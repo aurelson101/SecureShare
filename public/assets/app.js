@@ -1679,7 +1679,6 @@ async function retrieve(token, key, form) {
     throw new Error("invalid_payload");
   }
   if (manifest.files.length > 500) throw new Error("invalid_payload");
-  const results = [];
   for (const meta of manifest.files) {
     if (
       !Number.isSafeInteger(meta.size) ||
@@ -1689,23 +1688,81 @@ async function retrieve(token, key, form) {
       !/^\w{32}$/.test(meta.id)
     )
       throw new Error("invalid_payload");
-    const parts = [];
-    for (let i = 0; i < meta.chunks; i++) {
-      const response = await transport(
-        "/api/public/transfers/" + token + "/" + meta.id + "/" + i,
-        {},
-      );
-      if (!response.ok) throw new Error("unavailable");
-      try {
-        parts.push(
-          await C.decryptChunk(key, meta, i, await response.arrayBuffer()),
-        );
-      } catch {
-        throw new Error("invalid_payload");
-      }
+  }
+  const total = manifest.files.reduce((n, m) => n + m.chunks, 0),
+    bar = el("progress", { max: 100, value: 0 }),
+    note = el("p", { class: "status", role: "status" }),
+    tick = progressUi(bar, note),
+    sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+    results = [];
+  let finished = 0;
+  if (total > 8) form.append(bar, note);
+  try {
+    for (const meta of manifest.files) {
+      // One chunk: retried on network errors and server hiccups, fatal when the transfer is gone.
+      const get = async (i) => {
+        for (let attempt = 0; ; attempt++) {
+          let buffer;
+          try {
+            const response = await transport("/api/public/transfers/" + token + "/" + meta.id + "/" + i, {});
+            if (response.status === 404 || response.status === 410) throw new Error("unavailable");
+            if (!response.ok) throw new Error("retry");
+            buffer = await response.arrayBuffer();
+          } catch (e) {
+            if (e.message === "unavailable" || attempt >= 5) throw new Error("unavailable");
+            while (!navigator.onLine) await sleep(1000);
+            await sleep(Math.min(15000, 500 * 2 ** attempt));
+            continue;
+          }
+          try {
+            return await C.decryptChunk(key, meta, i, buffer);
+          } catch {
+            throw new Error("invalid_payload");
+          }
+        }
+      };
+      // Four chunks in flight; finished leading chunks move into Blobs so the JS heap stays small.
+      const parts = new Array(meta.chunks),
+        blobs = [];
+      let buf = [],
+        next = 0,
+        flushed = 0,
+        failed = false;
+      const worker = async () => {
+        while (!failed && next < meta.chunks) {
+          const i = next++;
+          try {
+            parts[i] = await get(i);
+          } catch (e) {
+            failed = true;
+            throw e;
+          }
+          tick((++finished / total) * 100);
+          while (parts[flushed]) {
+            buf.push(parts[flushed]);
+            parts[flushed++] = undefined;
+            if (buf.length >= 16) {
+              blobs.push(new Blob(buf));
+              buf = [];
+            }
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, meta.chunks) }, worker));
+      if (buf.length) blobs.push(new Blob(buf));
+      results.push({
+        blob: new Blob(blobs, { type: "application/octet-stream" }),
+        meta,
+      });
     }
-    results.push({
-      blob: new Blob(parts, { type: "application/octet-stream" }),
+  } finally {
+    bar.remove();
+    note.remove();
+  }
+  for (const r of results) {
+    const meta = r.meta;
+    delete r.meta;
+    Object.assign(r, {
       name:
         String(meta.name)
           .replace(/[\\/\x00-\x1f]/g, "_")
@@ -1918,18 +1975,12 @@ function editor(deposit) {
     count = uses(),
     status = el("p", { class: "status", role: "status" }),
     progress = el("progress", { max: 100, value: 0, hidden: true }),
-    mailTo = el("input", {
-      type: "text",
-      inputmode: "email",
-      autocomplete: "off",
-      "aria-label": t("emailTo"),
-      placeholder: "nom@exemple.com, …",
-    }),
+    mailTo = recipients(t("emailTo"), "nom@exemple.com, …"),
     mailMsg = el("textarea", { maxLength: 500, rows: 2, "aria-label": t("emailMessage") }),
     mailCopy = el("input", { type: "checkbox" }),
     mailRemind = el("input", { type: "checkbox" }),
     prefill = () => ({
-      to: parseRecipients(mailTo.value) || [],
+      to: parseRecipients(mailTo.value()) || [],
       message: mailMsg.value.trim(),
       copy: mailCopy.checked,
       remind: mailRemind.checked,
@@ -1938,9 +1989,9 @@ function editor(deposit) {
     usesTouched = false;
   // One opening per recipient unless the user chose another number themselves.
   count.addEventListener("input", () => (usesTouched = true));
-  mailTo.addEventListener("input", () => {
+  mailTo.node.addEventListener("rcptchange", () => {
     if (usesTouched) return;
-    const n = new Set(mailTo.value.toLowerCase().split(/[,;\s]+/).filter((s) => s.includes("@"))).size;
+    const n = new Set(mailTo.value().toLowerCase().split(/[,;\s]+/).filter((s) => s.includes("@"))).size;
     count.value = Math.min(Math.max(n, 1), settings.config.maxUses);
   });
   const cancelBtn = el(
@@ -1969,7 +2020,7 @@ function editor(deposit) {
       el(
         "div",
         { class: "email-more-body" },
-        field("emailTo", mailTo),
+        field("emailTo", mailTo.node),
         field("emailMessage", mailMsg),
         el("label", { class: "check" }, mailCopy, t("emailCopy")),
         el("label", { class: "check" }, mailRemind, t("emailRemind")),
@@ -1995,7 +2046,7 @@ function editor(deposit) {
     try {
       if (!deposit && !text.value.trim() && !files.get().length)
         throw new Error("noContent");
-      if (mailTo.value.trim() && !parseRecipients(mailTo.value))
+      if (mailTo.value().trim() && !parseRecipients(mailTo.value()))
         throw new Error("invalid_request");
       if (pw.enabled.checked && pw.input.value.length < 12)
         throw new Error("weak_password");
@@ -2136,6 +2187,81 @@ function progressUi(progress, status) {
     }
   };
 }
+// Recipient field: each address becomes a removable "chip" as soon as a comma, semicolon,
+// space or Enter is typed (or the field loses focus), like in Outlook.
+function recipients(label, placeholder) {
+  const list = [],
+    ok = (x) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(x),
+    input = el("input", { type: "text", inputmode: "email", autocomplete: "off", "aria-label": label, placeholder }),
+    node = el("div", { class: "rcpt" }, input),
+    changed = () => node.dispatchEvent(new Event("rcptchange", { bubbles: true })),
+    draw = () => {
+      node.querySelectorAll(".rcpt-chip").forEach((n) => n.remove());
+      list.forEach((x, i) =>
+        node.insertBefore(
+          el(
+            "span",
+            { class: "rcpt-chip" + (ok(x) && i < 5 ? "" : " bad"), title: x },
+            x,
+            el(
+              "button",
+              {
+                type: "button",
+                "aria-label": "× " + x,
+                onclick: () => {
+                  list.splice(i, 1);
+                  draw();
+                  input.focus();
+                },
+              },
+              "×",
+            ),
+          ),
+          input,
+        ),
+      );
+      input.placeholder = list.length ? "" : placeholder;
+      changed();
+    },
+    commit = (all) => {
+      const parts = input.value.split(/[\s,;]+/),
+        rest = all ? "" : parts.pop();
+      let added = false;
+      for (const p of parts) {
+        const x = p.trim().toLowerCase();
+        if (x && !list.includes(x)) (list.push(x), (added = true));
+      }
+      input.value = rest;
+      if (added) draw();
+      else changed();
+    };
+  input.addEventListener("input", () => (/[\s,;]/.test(input.value) ? commit(false) : changed()));
+  input.addEventListener("blur", () => input.value.trim() && commit(true));
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && input.value.trim()) {
+      e.preventDefault();
+      commit(true);
+    } else if (e.key === "Backspace" && !input.value && list.length) {
+      input.value = list.pop();
+      draw();
+    }
+  });
+  node.addEventListener("click", (e) => e.target === node && input.focus());
+  return {
+    node,
+    value: () => [...list, ...input.value.split(/[\s,;]+/).filter(Boolean)].join(", "),
+    set: (arr) => {
+      list.splice(0, list.length, ...arr.map((x) => x.toLowerCase()));
+      input.value = "";
+      draw();
+    },
+    clear: () => {
+      list.length = 0;
+      input.value = "";
+      draw();
+    },
+  };
+}
 function parseRecipients(v) {
   const list = v.split(/[\s,;]+/).filter(Boolean);
   return list.length <= 5 && list.every((x) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(x))
@@ -2143,13 +2269,7 @@ function parseRecipients(v) {
     : null;
 }
 function emailForm(url, password, prefill) {
-  const to = el("input", {
-      type: "text",
-      inputmode: "email",
-      autocomplete: "off",
-      "aria-label": t("emailTo"),
-      placeholder: "nom@exemple.com",
-    }),
+  const to = recipients(t("emailTo"), "nom@exemple.com"),
     msg = el("textarea", {
       maxLength: 500,
       rows: 2,
@@ -2187,7 +2307,7 @@ function emailForm(url, password, prefill) {
       el(
         "div",
         { class: "email-row" },
-        to,
+        to.node,
         el("button", { type: "submit", class: "primary" }, t("emailSend")),
       ),
       more,
@@ -2196,7 +2316,7 @@ function emailForm(url, password, prefill) {
     );
   lang.value = locale;
   if (prefill?.to?.length) {
-    to.value = prefill.to.join(", ");
+    to.set(prefill.to);
     msg.value = prefill.message || "";
     copyBox.checked = !!prefill.copy;
     remindBox.checked = !!prefill.remind;
@@ -2205,7 +2325,7 @@ function emailForm(url, password, prefill) {
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     form.querySelectorAll(".error").forEach((n) => n.remove());
-    const list = parseRecipients(to.value);
+    const list = parseRecipients(to.value());
     if (!list || !list.length)
       return failure(new Error("invalid_request"), form);
     try {
@@ -2222,7 +2342,7 @@ function emailForm(url, password, prefill) {
       status.className = "status ok";
       status.textContent = "✓ " + t("emailQueued") + " (" + r.sent + ")";
       form.dispatchEvent(new Event("emailok"));
-      to.value = "";
+      to.clear();
       msg.value = "";
     } catch (err) {
       status.textContent = "";

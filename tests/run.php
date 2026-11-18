@@ -198,7 +198,23 @@ test("each e-mail recipient gets a personal one-time link and nobody can use up 
     eq(count(array_unique($urls)), 3);
     eq(in_array($t, $urls, true), false);
     // recipient A tries to use as many openings as possible: only the first works
-    authorize(link($urls["a@example.test"], false, true), []);
+    $auth = authorize(link($urls["a@example.test"], false, true), []);
+    eq(sql("SELECT recipient FROM transfers WHERE token_hash=?", [SecureShare\hashToken($auth["transferToken"])])->fetchColumn(), "a@example.test");
+    // the address is dropped from the transfer row once the transfer is over
+    sql("UPDATE transfers SET state='FINISHED' WHERE token_hash=?", [SecureShare\hashToken($auth["transferToken"])]);
+    SecureShare\cleanup();
+    eq(sql("SELECT recipient FROM transfers WHERE token_hash=?", [SecureShare\hashToken($auth["transferToken"])])->fetchColumn(), "");
+    // the creator is told which mailbox opened the link
+    SecureShare\event("retrieval_client_ack", sql("SELECT * FROM links WHERE id=?", [$l["id"]])->fetch() + ["recipient" => "a@example.test"], 0);
+    eq((int) sql("SELECT COUNT(*) FROM settings WHERE key LIKE 'who:%' AND value='a@example.test'")->fetchColumn(), 1);
+    [$sn, $hn] = SecureShare\notificationMail("retrieval_client_ack", "en", null, "a@example.test");
+    eq(str_contains($hn, "Opened by a@example.test."), true);
+    [$sn, $hn] = SecureShare\notificationMail("retrieval_client_ack", "fr", null, "a@example.test");
+    eq(str_contains($hn, "Ouvert par a@example.test."), true);
+    [$sn, $hn] = SecureShare\notificationMail("retrieval_client_ack", "en", null);
+    eq(str_contains($hn, "Opened by"), false);
+    [$sn, $hn] = SecureShare\notificationMail("retrieval_client_ack", "en", null, "<b>x</b>@example.test");
+    eq(str_contains($hn, "<b>x</b>"), false);
     rejects(fn() => authorize(link($urls["a@example.test"], false, true), []), 410);
     rejects(fn() => authorize(link($urls["a@example.test"], false, true), []), 410);
     // B and C can still read; the link is consumed only after the last one
@@ -229,6 +245,34 @@ test("the creator's own link and personal links do not starve each other", funct
     }
     eq(sql("SELECT status FROM links WHERE id=?", [$l["id"]])->fetchColumn(), "CONSUMED");
     sql("DELETE FROM settings WHERE key LIKE 'outbox:%' OR key LIKE 'remind:%'");
+});
+test("large uploads: the window grows with the size and a short link is not cut short while uploading", function () {
+    // 5-minute link, 300 MB payload: the upload window is proportional to the size (capped at 3 hours)
+    [$t, $l] = newLink(["expiresIn" => 300]);
+    $big = bin2hex(random_bytes(16));
+    $u = reserve($l, ["manifest" => base64_encode(random_bytes(64)), "files" => [["id" => $big, "bytes" => 100 * 1048576 + 1600, "chunks" => 100]]]);
+    $window = (int) sql("SELECT expires-created FROM uploads WHERE token_hash=?", [SecureShare\hashToken($u["uploadToken"])])->fetchColumn();
+    eq($window > 1800 && $window <= 10800, true);
+    // the upload outlasts the link's own 5 minutes: it must still be accepted and the link must not be expired
+    sql("UPDATE links SET created=created-400,expires=expires-400 WHERE id=?", [$l["id"]]);
+    SecureShare\cleanup();
+    eq(sql("SELECT status FROM links WHERE id=?", [$l["id"]])->fetchColumn(), "UPLOADING");
+    chunk($u["uploadToken"], $big, 0, str_repeat("c", 1048592));
+    // the expiry then counts from the end of the upload
+    $f = bin2hex(random_bytes(16));
+    [$t2, $l2] = newLink(["expiresIn" => 300]);
+    $u2 = reserve($l2, ["manifest" => base64_encode(random_bytes(64)), "files" => [["id" => $f, "bytes" => 1048592, "chunks" => 1]]]);
+    sql("UPDATE links SET created=created-400,expires=expires-400 WHERE id=?", [$l2["id"]]);
+    chunk($u2["uploadToken"], $f, 0, str_repeat("c", 1048592));
+    complete($u2["uploadToken"]);
+    $row = sql("SELECT status,expires FROM links WHERE id=?", [$l2["id"]])->fetch();
+    eq($row["status"], "ACTIVE");
+    eq($row["expires"] >= time() + 290 && $row["expires"] <= time() + 310, true);
+    authorize(link($t2), []);
+    // an abandoned upload past its window does expire with the link
+    sql("UPDATE uploads SET expires=? WHERE token_hash=?", [time() - 1, SecureShare\hashToken($u["uploadToken"])]);
+    SecureShare\cleanup();
+    eq(in_array(sql("SELECT status FROM links WHERE id=?", [$l["id"]])->fetchColumn(), ["EXPIRED", "DELETED"], true), true);
 });
 test("expiration and revocation reject new access", function () use ($a) {
     [$t, $l] = newLink();

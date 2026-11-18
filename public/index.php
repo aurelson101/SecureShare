@@ -363,8 +363,13 @@ try {
             check((bool) $c, 404, "not_found");
             $f = fopen(objectPath($m[2], (int) $m[3]), "rb");
             check($f !== false, 410, "unavailable");
-            sql("UPDATE transfers SET bytes=bytes+? WHERE id=?", [
+            // Sliding window: every served chunk keeps the transfer alive 15 more minutes, but only
+            // while no more than twice the payload size has been served (bounded, no endless polling).
+            sql("UPDATE transfers SET bytes=bytes+?,expires=CASE WHEN bytes+?<=? THEN MAX(expires,?) ELSE expires END WHERE id=?", [
                 $c["bytes"],
+                $c["bytes"],
+                2 * (int) $t["expected"],
+                time() + 900,
                 $t["id"],
             ]);
             return $f;
@@ -386,7 +391,7 @@ try {
             $l = sql("SELECT * FROM links WHERE id=?", [
                 $t["link_id"],
             ])->fetch();
-            event("retrieval_client_ack", $l, (int) $t["bytes"]);
+            event("retrieval_client_ack", $l + ["recipient" => (string) $t["recipient"]], (int) $t["bytes"]);
         });
         require __DIR__ . "/../app/Jobs.php";
         SecureShare\cleanup();

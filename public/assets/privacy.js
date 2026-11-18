@@ -29,7 +29,7 @@ const pages = {
     sections: [
       ["What the server can and cannot see", "", [
         "<b>Cannot see:</b> your messages and the content of your files. The decryption key is in the part of the link after the # sign, which your browser never sends to the server.",
-        "<b>Can see:</b> basic technical information about a link, such as its creator, dates, size and status.",
+        "<b>Can see:</b> basic technical information about a link, such as its creator, e-mail recipients, dates, size and status.",
       ]],
       ["Your responsibilities", "", [
         "Protect the <b>complete link</b>: anyone who holds it can open the content within its limits.",
@@ -73,7 +73,7 @@ const pages = {
     sections: [
       ["Ce que le serveur voit ou non", "", [
         "<b>Ne voit pas :</b> vos messages ni le contenu de vos fichiers. La clé de déchiffrement se trouve dans la partie du lien après le signe #, que votre navigateur n’envoie jamais au serveur.",
-        "<b>Voit :</b> des informations techniques de base sur un lien, comme son créateur, ses dates, sa taille et son statut.",
+        "<b>Voit :</b> des informations techniques de base sur un lien, comme son créateur, ses destinataires e-mail, ses dates, sa taille et son statut.",
       ]],
       ["Votre responsabilité", "", [
         "Protégez le <b>lien complet</b> : toute personne qui le possède peut ouvrir le contenu dans ses limites.",
@@ -117,7 +117,7 @@ const pages = {
     sections: [
       ["Lo que el servidor puede y no puede ver", "", [
         "<b>No ve:</b> sus mensajes ni el contenido de sus archivos. La clave de descifrado está en la parte del enlace posterior al signo #, que su navegador nunca envía al servidor.",
-        "<b>Ve:</b> información técnica básica de un enlace, como su creador, fechas, tamaño y estado.",
+        "<b>Ve:</b> información técnica básica de un enlace, como su creador, destinatarios de correo, fechas, tamaño y estado.",
       ]],
       ["Su responsabilidad", "", [
         "Proteja el <b>enlace completo</b>: quien lo tenga puede abrir el contenido dentro de sus límites.",
@@ -161,7 +161,7 @@ const pages = {
     sections: [
       ["Čo server vidí a nevidí", "", [
         "<b>Nevidí:</b> vaše správy ani obsah súborov. Dešifrovací kľúč je v časti odkazu za znakom #, ktorú váš prehliadač nikdy neposiela serveru.",
-        "<b>Vidí:</b> základné technické informácie o odkaze, napríklad tvorcu, dátumy, veľkosť a stav.",
+        "<b>Vidí:</b> základné technické informácie o odkaze, napríklad tvorcu, e-mailových príjemcov, dátumy, veľkosť a stav.",
       ]],
       ["Vaša zodpovednosť", "", [
         "Chráňte <b>celý odkaz</b>: kto ho má, môže obsah otvoriť v rámci jeho obmedzení.",

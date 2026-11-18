@@ -147,6 +147,21 @@ function db(): PDO
         $db->exec("CREATE INDEX IF NOT EXISTS link_tokens_link ON link_tokens(link_id,used)");
         $db->exec("PRAGMA user_version=8");
     }
+    if ((int) $db->query("PRAGMA user_version")->fetchColumn() === 8) {
+        $has = ["link_tokens" => false, "transfers" => false];
+        foreach (["link_tokens" => "email", "transfers" => "recipient"] as $table => $column) {
+            foreach ($db->query("PRAGMA table_info($table)") as $col) {
+                $has[$table] = $has[$table] || $col["name"] === $column;
+            }
+        }
+        if (!$has["link_tokens"]) {
+            $db->exec("ALTER TABLE link_tokens ADD COLUMN email TEXT NOT NULL DEFAULT ''");
+        }
+        if (!$has["transfers"]) {
+            $db->exec("ALTER TABLE transfers ADD COLUMN recipient TEXT NOT NULL DEFAULT ''");
+        }
+        $db->exec("PRAGMA user_version=9");
+    }
     if ((int) $db->query("PRAGMA user_version")->fetchColumn() < 4) {
         $db->exec(
             "CREATE INDEX IF NOT EXISTS events_link ON events(link_id,at);" .
@@ -219,6 +234,9 @@ function event(string $name, ?array $link = null, int $bytes = 0): void
         $prev = (string) sql("SELECT chain FROM events WHERE chain<>'' ORDER BY rowid DESC LIMIT 1")->fetchColumn();
         sql("INSERT INTO events(id,at,event,link_id,email,kind,bytes) VALUES(?,?,?,?,?,?,?)", $row);
         sql("UPDATE events SET chain=? WHERE id=?", [eventChain($prev, $row), $eventId]);
+        if ($name === "retrieval_client_ack" && ($link["recipient"] ?? "") !== "") {
+            sql("INSERT INTO settings(key,value,updated) VALUES(?,?,?)", ["who:" . $eventId, $link["recipient"], time()]);
+        }
     };
     db()->inTransaction() ? $insert() : tx($insert);
     if (in_array($name, ["deposit_complete", "retrieval_client_ack", "expiry_warning", "link_locked"], true)

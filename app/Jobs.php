@@ -10,8 +10,8 @@ function cleanup(): array
         $orphaned = 0;
         foreach (
             sql(
-                "SELECT * FROM links WHERE status IN ('ACTIVE','UPLOADING') AND expires<=?",
-                [$now],
+                "SELECT * FROM links WHERE status IN ('ACTIVE','UPLOADING') AND expires<=? AND NOT (kind='secret' AND status='UPLOADING' AND EXISTS(SELECT 1 FROM uploads u WHERE u.link_id=links.id AND u.state='UPLOADING' AND u.expires>?))",
+                [$now, $now],
             )->fetchAll()
             as $l
         ) {
@@ -76,6 +76,8 @@ function cleanup(): array
             [$now],
         );
         sql("DELETE FROM link_tokens WHERE link_id IN (SELECT id FROM links WHERE status='DELETED')");
+        sql("UPDATE transfers SET recipient='' WHERE recipient<>'' AND state<>'ACTIVE'");
+        sql("DELETE FROM settings WHERE key LIKE 'who:%' AND updated<?", [$now - 604800]);
         foreach (glob(root() . "/objects/*") ?: [] as $file) {
             if (
                 !is_file($file) ||
@@ -1055,7 +1057,7 @@ function warnExpiring(): void
         tx(fn() => event("expiry_warning", $l));
     }
 }
-function notificationMail(string $event, string $lang, ?string $deepPath = null): array
+function notificationMail(string $event, string $lang, ?string $deepPath = null, string $who = ""): array
 {
     $lang = normLang($lang);
     $T = [
@@ -1091,10 +1093,14 @@ function notificationMail(string $event, string $lang, ?string $deepPath = null)
         "sk" => "Toto oznámenie neobsahuje súbory ani heslá.",
     ][$lang];
     [$subject, $title, $line, $button] = ($T[$event] ?? $T["retrieval_client_ack"])[$lang];
+    $lines = [$line];
+    if ($who !== "" && $event === "retrieval_client_ack") {
+        $lines[] = sprintf(["fr" => "Ouvert par %s.", "en" => "Opened by %s.", "es" => "Abierto por %s.", "sk" => "Otvorené: %s."][$lang], $who);
+    }
     $target = $deepPath !== null && preg_match('~^/r/[A-Za-z0-9_-]{43}$~D', $deepPath) ? $deepPath : "/app";
     return [
         "[" . settings()["mailFromName"] . "] " . $subject,
-        mailLayout($title, [$line], [[$button, "/oauth2/start?rd=" . rawurlencode($target), true]], $note, $lang),
+        mailLayout($title, $lines, [[$button, "/oauth2/start?rd=" . rawurlencode($target), true]], $note, $lang),
     ];
 }
 function sendEventNotifications(): void
@@ -1103,8 +1109,14 @@ function sendEventNotifications(): void
     foreach ($rows as $row) {
         job($row["name"], function () use ($row) {
             $path = $row["event"] === "deposit_complete" && $row["link"] ? recoveryPath($row["link"]) : null;
-            [$subject, $html] = notificationMail($row["event"], $row["lang"], $path);
-            return graphMail($row["email"], $subject, $html);
+            $key = "who:" . substr($row["name"], strlen("notification:"));
+            $who = (string) sql("SELECT value FROM settings WHERE key=?", [$key])->fetchColumn();
+            [$subject, $html] = notificationMail($row["event"], $row["lang"], $path, $who);
+            $r = graphMail($row["email"], $subject, $html);
+            if (($r["status"] ?? 0) === 202) {
+                sql("DELETE FROM settings WHERE key=?", [$key]);
+            }
+            return $r;
         }, true);
     }
 }

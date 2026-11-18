@@ -1849,3 +1849,68 @@ body.dark .status.ok {
     padding-top: 0.7rem;
   }
 }
+.rcpt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 3rem;
+  padding: 0.3rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--field);
+  cursor: text;
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+.rcpt:focus-within {
+  border-color: var(--blue);
+  box-shadow: 0 0 0 3px #0475bb26;
+}
+.rcpt input {
+  flex: 1 1 9rem;
+  width: auto;
+  min-width: 8rem;
+  border: 0 !important;
+  outline: 0 !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  padding: 0.4rem 0.3rem;
+}
+.rcpt-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  max-width: 100%;
+  padding: 0.2rem 0.3rem 0.2rem 0.7rem;
+  border-radius: 999px;
+  background: #e1f0ff;
+  color: #05466f;
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+}
+.rcpt-chip.bad {
+  background: #ffe3e0;
+  color: #9b1c12;
+}
+.rcpt-chip button {
+  all: unset;
+  cursor: pointer;
+  width: 1.4rem;
+  height: 1.4rem;
+  border-radius: 50%;
+  text-align: center;
+  line-height: 1.4rem;
+}
+.rcpt-chip button:hover,
+.rcpt-chip button:focus-visible {
+  background: #0002;
+}
+body.dark .rcpt-chip {
+  background: #12304f;
+  color: #bfe3ff;
+}
+body.dark .rcpt-chip.bad {
+  background: #4a1d1a;
+  color: #ffc9c4;
+}

@@ -12,7 +12,7 @@ function link(string $token, bool $recovery = false, bool $personal = false): ar
     if (!$v && $personal) {
         // A personal one-time token minted for one e-mail recipient.
         $v = sql(
-            "SELECT l.*,t.token_hash AS tok_hash,t.used AS tok_used FROM link_tokens t JOIN links l ON l.id=t.link_id WHERE t.token_hash=?",
+            "SELECT l.*,t.token_hash AS tok_hash,t.used AS tok_used,t.email AS tok_email FROM link_tokens t JOIN links l ON l.id=t.link_id WHERE t.token_hash=?",
             [hashToken($token)],
         )->fetch();
     }
@@ -247,6 +247,8 @@ function reserve(array $l, array $b): array
             }
             $uid = id();
             $t = token();
+            // Time allowed to send the payload: proportional to its size (about 100 KB/s at least), 30 min to 3 h.
+            $window = (int) min(10800, max(1800, 900 + intdiv($total, 102400)));
             sql(
                 "INSERT INTO uploads(id,token_hash,link_id,state,created,expires,manifest,wrapped_key,expected) VALUES(?,?,?,?,?,?,?,?,?)",
                 [
@@ -255,7 +257,7 @@ function reserve(array $l, array $b): array
                     $l["id"],
                     "UPLOADING",
                     time(),
-                    min(time() + 1800, $l["expires"]),
+                    $l["kind"] === "secret" ? time() + $window : min(time() + $window, $l["expires"]),
                     $manifest,
                     $wrapped,
                     $total,
@@ -283,7 +285,7 @@ function upload(string $t): array
         (bool) $u &&
             $u["state"] === "UPLOADING" &&
             $u["expires"] > time() &&
-            $u["link_expires"] > time() &&
+            ($u["link_expires"] > time() || ($u["kind"] === "secret" && $u["link_status"] === "UPLOADING")) &&
             in_array($u["link_status"], ["ACTIVE", "UPLOADING"], true),
         410,
         "unavailable",
@@ -380,7 +382,10 @@ function complete(string $t): array
                 $u["link_id"],
             ])->fetch();
             if ($l["kind"] === "secret") {
-                sql("UPDATE links SET status='ACTIVE' WHERE id=?", [$l["id"]]);
+                sql("UPDATE links SET status='ACTIVE',expires=? WHERE id=?", [
+                    time() + max(300, (int) $l["expires"] - (int) $l["created"]),
+                    $l["id"],
+                ]);
             } else {
                 sql("UPDATE links SET used=used+1 WHERE id=?", [$l["id"]]);
             }
@@ -398,12 +403,13 @@ function complete(string $t): array
 function authorize(array $l, array $b, ?array $a = null): array
 {
     $tok = $l["tok_hash"] ?? null;
+    $who = (string) ($l["tok_email"] ?? "");
     if ($l["kind"] === "secret") {
         // Outside the transaction so failed attempts persist for the lockout.
         available($l);
         proof($l, $b["proof"] ?? null);
     }
-    return tx(function () use ($l, $b, $a, $tok) {
+    return tx(function () use ($l, $b, $a, $tok, $who) {
         $l = sql("SELECT * FROM links WHERE id=?", [$l["id"]])->fetch();
         available($l);
         if ($l["kind"] === "deposit") {
@@ -448,12 +454,13 @@ function authorize(array $l, array $b, ?array $a = null): array
         }
         sql("UPDATE uploads SET used=used+1 WHERE id=?", [$u["id"]]);
         $t = token();
-        sql("INSERT INTO transfers VALUES(?,?,?,?,?,0)", [
+        sql("INSERT INTO transfers(id,token_hash,upload_id,expires,state,bytes,recipient) VALUES(?,?,?,?,?,0,?)", [
             id(),
             hashToken($t),
             $u["id"],
             time() + 900,
             "ACTIVE",
+            $who,
         ]);
         event("retrieval_authorized", $l);
         return [
@@ -466,7 +473,7 @@ function authorize(array $l, array $b, ?array $a = null): array
 function transfer(string $t): array
 {
     $s = sql(
-        "SELECT t.*,u.manifest,u.link_id FROM transfers t JOIN uploads u ON u.id=t.upload_id WHERE t.token_hash=?",
+        "SELECT t.*,u.manifest,u.link_id,u.expected FROM transfers t JOIN uploads u ON u.id=t.upload_id WHERE t.token_hash=?",
         [hashToken($t)],
     )->fetch();
     check(
@@ -829,7 +836,7 @@ function sendLinkMail(array $a, array $b): int
         tx(function () use ($people, $l, $m, $queue, $remind) {
             foreach ($people as $x) {
                 $t = token();
-                sql("INSERT INTO link_tokens(token_hash,link_id) VALUES(?,?)", [hashToken($t), $l["id"]]);
+                sql("INSERT INTO link_tokens(token_hash,link_id,email) VALUES(?,?,?)", [hashToken($t), $l["id"], $x]);
                 $queue([$x], "/s/" . $t . ($m[3] ?? ""), $t, $remind);
             }
             sql(
