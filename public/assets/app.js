@@ -1934,7 +1934,15 @@ function editor(deposit) {
       copy: mailCopy.checked,
       remind: mailRemind.checked,
     });
-  let ctl = null;
+  let ctl = null,
+    usesTouched = false;
+  // One opening per recipient unless the user chose another number themselves.
+  count.addEventListener("input", () => (usesTouched = true));
+  mailTo.addEventListener("input", () => {
+    if (usesTouched) return;
+    const n = new Set(mailTo.value.toLowerCase().split(/[,;\s]+/).filter((s) => s.includes("@"))).size;
+    count.value = Math.min(Math.max(n, 1), settings.config.maxUses);
+  });
   const cancelBtn = el(
     "button",
     { type: "button", class: "danger", hidden: true, onclick: () => ctl?.abort() },
@@ -2315,7 +2323,10 @@ async function route() {
   document
     .querySelector(".topbar nav")
     .setAttribute("aria-label", t("account"));
-  document.querySelector("#footer").textContent = t("security");
+  document.querySelector("#footer").replaceChildren(
+    document.createTextNode(t("security") + " · "),
+    el("a", { href: "/assets/privacy.html?lang=" + locale }, {"fr": "Confidentialité et sécurité", "en": "Privacy and security", "es": "Privacidad y seguridad", "sk": "Súkromie a bezpečnosť"}[locale] || "Privacy and security"),
+  );
   try {
     const match = location.pathname.match(/^\/(s|d|r)\/([A-Za-z0-9_-]{43})$/);
     if (location.pathname === "/admin") await admin();

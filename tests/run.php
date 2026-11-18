@@ -180,6 +180,56 @@ test("N-use links enforce the configured limit", function () {
     authorize(link($t), []);
     rejects(fn() => authorize(link($t), []), 410);
 });
+test("each e-mail recipient gets a personal one-time link and nobody can use up the others'", function () use ($a) {
+    [$t, $l] = newLink(["limit" => 1]);
+    ready($l);
+    $base = rtrim(getenv("PUBLIC_URL") ?: "", "/");
+    eq(SecureShare\sendLinkMail($a, ["url" => $base . "/s/" . $t . "#k=zz", "to" => ["a@example.test", "b@example.test", "c@example.test"], "lang" => "en"]), 3);
+    eq((int) sql("SELECT COUNT(*) FROM link_tokens WHERE link_id=?", [$l["id"]])->fetchColumn(), 3);
+    eq((int) sql("SELECT max_uses FROM links WHERE id=?", [$l["id"]])->fetchColumn(), 3);
+    $urls = [];
+    foreach (sql("SELECT key,value FROM settings WHERE key LIKE 'outbox:%'")->fetchAll() as $row) {
+        $p = json_decode((string) SecureShare\openBox($row["value"]), true);
+        if (($p["link"] ?? "") === $l["id"] && preg_match('~/s/([A-Za-z0-9_-]{43})#k=zz~', $p["html"], $m)) {
+            $urls[$p["to"][0]] = $m[1];
+        }
+    }
+    eq(count($urls), 3);
+    eq(count(array_unique($urls)), 3);
+    eq(in_array($t, $urls, true), false);
+    // recipient A tries to use as many openings as possible: only the first works
+    authorize(link($urls["a@example.test"], false, true), []);
+    rejects(fn() => authorize(link($urls["a@example.test"], false, true), []), 410);
+    rejects(fn() => authorize(link($urls["a@example.test"], false, true), []), 410);
+    // B and C can still read; the link is consumed only after the last one
+    authorize(link($urls["b@example.test"], false, true), []);
+    eq(sql("SELECT status FROM links WHERE id=?", [$l["id"]])->fetchColumn(), "ACTIVE");
+    authorize(link($urls["c@example.test"], false, true), []);
+    eq(sql("SELECT status FROM links WHERE id=?", [$l["id"]])->fetchColumn(), "CONSUMED");
+    rejects(fn() => authorize(link($urls["b@example.test"], false, true), []), 410);
+    // a personal token is not valid as a creator/upload token and unknown tokens stay 404
+    rejects(fn() => link($urls["a@example.test"]), 404);
+    rejects(fn() => link(token(), false, true), 404);
+    sql("DELETE FROM settings WHERE key LIKE 'outbox:%' OR key LIKE 'remind:%'");
+});
+test("the creator's own link and personal links do not starve each other", function () use ($a) {
+    [$t, $l] = newLink(["limit" => 1]);
+    ready($l);
+    $base = rtrim(getenv("PUBLIC_URL") ?: "", "/");
+    SecureShare\sendLinkMail($a, ["url" => $base . "/s/" . $t . "#k=q", "to" => ["a@example.test", "b@example.test"], "lang" => "en"]);
+    $tok = sql("SELECT token_hash FROM link_tokens WHERE link_id=?", [$l["id"]])->fetchAll(PDO::FETCH_COLUMN);
+    eq(count($tok), 2);
+    authorize(link($t), []);
+    authorize(link($t), []);
+    // pool is spent by the creator's link, yet both personal links still open once
+    eq(sql("SELECT status FROM links WHERE id=?", [$l["id"]])->fetchColumn(), "ACTIVE");
+    foreach ($tok as $h) {
+        $row = sql("SELECT l.*,t.token_hash AS tok_hash,t.used AS tok_used FROM link_tokens t JOIN links l ON l.id=t.link_id WHERE t.token_hash=?", [$h])->fetch();
+        authorize($row, []);
+    }
+    eq(sql("SELECT status FROM links WHERE id=?", [$l["id"]])->fetchColumn(), "CONSUMED");
+    sql("DELETE FROM settings WHERE key LIKE 'outbox:%' OR key LIKE 'remind:%'");
+});
 test("expiration and revocation reject new access", function () use ($a) {
     [$t, $l] = newLink();
     ready($l);
@@ -866,14 +916,14 @@ test("long expiries, copy/reminder queueing, per-user quota and APP_KEY rotation
     $base = rtrim(getenv("PUBLIC_URL") ?: "", "/");
     $before = (int) sql("SELECT COUNT(*) FROM settings WHERE key LIKE 'outbox:%' OR key LIKE 'remind:%'")->fetchColumn();
     eq(SecureShare\sendLinkMail($a, ["url" => $base . "/s/" . $t . "#k=zz", "to" => ["x@example.test"], "copy" => true, "remind" => true, "lang" => "es"]), 2);
-    eq((int) sql("SELECT COUNT(*) FROM settings WHERE key LIKE 'outbox:%' OR key LIKE 'remind:%'")->fetchColumn(), $before + 2);
+    eq((int) sql("SELECT COUNT(*) FROM settings WHERE key LIKE 'outbox:%' OR key LIKE 'remind:%'")->fetchColumn(), $before + 3);
     $r = sql("SELECT key,value FROM settings WHERE key LIKE 'remind:%' ORDER BY updated DESC,rowid DESC LIMIT 1")->fetch();
     $p = json_decode((string) SecureShare\openBox($r["value"]), true);
     eq($p["to"], ["x@example.test"]);
     eq(str_starts_with($p["subject"], "Recordatorio: "), true);
     SecureShare\sendOutbox();
     eq((int) sql("SELECT COUNT(*) FROM settings WHERE key=?", [$r["key"]])->fetchColumn(), 1);
-    sql("UPDATE links SET used=1 WHERE id=?", [$l["id"]]);
+    sql("UPDATE link_tokens SET used=1 WHERE token_hash=?", [$p["tok"]]);
     sql("UPDATE settings SET key=? WHERE key=?", ["remind:" . sprintf("%010d", time() - 5) . ":x", $r["key"]]);
     SecureShare\sendOutbox();
     eq((int) sql("SELECT COUNT(*) FROM settings WHERE key LIKE 'remind:%'")->fetchColumn(), 0);

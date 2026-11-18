@@ -75,6 +75,7 @@ function cleanup(): array
             "UPDATE links SET status='DELETED',crypto='{}',password_hash=NULL,instructions='',title='',recovery_hash=NULL,deleted=? WHERE status IN ('EXPIRED','REVOKED','CONSUMED','PENDING_DELETE') AND NOT EXISTS(SELECT 1 FROM uploads u WHERE u.link_id=links.id AND u.state<>'DELETED')",
             [$now],
         );
+        sql("DELETE FROM link_tokens WHERE link_id IN (SELECT id FROM links WHERE status='DELETED')");
         foreach (glob(root() . "/objects/*") ?: [] as $file) {
             if (
                 !is_file($file) ||
@@ -1123,7 +1124,8 @@ function sendOutbox(): void
         }
         if (!empty($p["unused"])) {
             $l = sql("SELECT status,used,expires FROM links WHERE id=?", [$p["link"] ?? ""])->fetch();
-            if (!$l || (int) $l["used"] > 0 || !in_array($l["status"], ["ACTIVE", "UPLOADING"], true) || $l["expires"] <= time() + 600) {
+            $opened = isset($p["tok"]) ? (int) sql("SELECT used FROM link_tokens WHERE token_hash=?", [$p["tok"]])->fetchColumn() : (int) ($l["used"] ?? 0);
+            if (!$l || $opened > 0 || !in_array($l["status"], ["ACTIVE", "UPLOADING"], true) || $l["expires"] <= time() + 600) {
                 sql("DELETE FROM settings WHERE key=?", [$row["key"]]);
                 continue;
             }

@@ -19,7 +19,7 @@ Everything is encrypted **in the browser** before it leaves the device: the serv
 **For users**
 - Send text, files, folders (auto-packed as ZIP) or any mix; drag & drop; progress with time remaining; **cancel** an upload at any time.
 - Expiry from 5 minutes to **30 days**, number of allowed retrievals, optional **password** (it takes part in the encryption).
-- **Send the link by e-mail from the interface** (up to 5 recipients, personal message, FR/EN/ES/SK template, "send me a copy", automatic reminder after 24 h if the link was not opened). No mail client is opened.
+- **Send the link by e-mail from the interface** (up to 5 recipients, personal message, FR/EN/ES/SK template, "send me a copy", automatic reminder after 24 h if the link was not opened). No mail client is opened. **Each recipient receives a personal one-time link**, so with 4 recipients all 4 can read and nobody can use up the others' openings.
 - **Customer deposit links**: external people upload files to you, encrypted to your key.
 - QR code, link history (active links only), extend/revoke, e-mail notifications (deposit received, content opened, expiry soon, link locked).
 - Interface and e-mails in **French, English, Spanish and Slovak**; the language is stored on the user's profile. Dark mode, installable PWA, responsive from phone to 4K.

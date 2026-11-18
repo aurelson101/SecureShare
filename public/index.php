@@ -263,11 +263,12 @@ try {
         preg_match('~^/api/(public|employee)/links/([\w-]{43})$~D', $p, $m) &&
         $method === "GET"
     ) {
-        $l = link($m[2], $m[1] === "employee");
+        $l = link($m[2], $m[1] === "employee", $m[1] === "public");
         if ($m[1] === "employee") {
             owner($l, $a);
         }
         available($l);
+        check(($l["tok_used"] ?? 0) < 1, 410, "unavailable");
         check(
             !($m[1] === "public" && $l["kind"] === "deposit" && $l["used"] >= $l["max_uses"]),
             410,
@@ -279,7 +280,7 @@ try {
             "crypto" => json_decode($l["crypto"], true),
             "title" => $l["title"],
             "instructions" => $l["instructions"],
-            "remaining" => max(0, $l["max_uses"] - $l["used"]),
+            "remaining" => isset($l["tok_hash"]) ? 1 : max(0, $l["max_uses"] - $l["used"]),
         ];
         if ($m[1] === "employee") {
             $r["submissions"] = sql(
@@ -298,7 +299,7 @@ try {
         $method === "POST"
     ) {
         $employee = $m[1] === "employee";
-        $l = link($m[2], $employee && $m[3] === "retrieve");
+        $l = link($m[2], $employee && $m[3] === "retrieve", !$employee && $m[3] === "retrieve");
         $b = body();
         if ($m[3] === "uploads") {
             if ($l["kind"] === "secret") {

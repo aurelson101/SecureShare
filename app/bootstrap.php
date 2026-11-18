@@ -142,6 +142,11 @@ function db(): PDO
             $db->exec("PRAGMA user_version=7");
         }
     }
+    if ((int) $db->query("PRAGMA user_version")->fetchColumn() === 7) {
+        $db->exec("CREATE TABLE IF NOT EXISTS link_tokens(token_hash TEXT PRIMARY KEY,link_id TEXT NOT NULL,used INTEGER NOT NULL DEFAULT 0)");
+        $db->exec("CREATE INDEX IF NOT EXISTS link_tokens_link ON link_tokens(link_id,used)");
+        $db->exec("PRAGMA user_version=8");
+    }
     if ((int) $db->query("PRAGMA user_version")->fetchColumn() < 4) {
         $db->exec(
             "CREATE INDEX IF NOT EXISTS events_link ON events(link_id,at);" .

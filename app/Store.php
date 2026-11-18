@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 namespace SecureShare;
-function link(string $token, bool $recovery = false): array
+function link(string $token, bool $recovery = false, bool $personal = false): array
 {
     $v = sql(
         "SELECT * FROM links WHERE " .
@@ -9,6 +9,13 @@ function link(string $token, bool $recovery = false): array
             "=?",
         [hashToken($token)],
     )->fetch();
+    if (!$v && $personal) {
+        // A personal one-time token minted for one e-mail recipient.
+        $v = sql(
+            "SELECT l.*,t.token_hash AS tok_hash,t.used AS tok_used FROM link_tokens t JOIN links l ON l.id=t.link_id WHERE t.token_hash=?",
+            [hashToken($token)],
+        )->fetch();
+    }
     check((bool) $v, 404, "not_found");
     return $v;
 }
@@ -390,12 +397,13 @@ function complete(string $t): array
 }
 function authorize(array $l, array $b, ?array $a = null): array
 {
+    $tok = $l["tok_hash"] ?? null;
     if ($l["kind"] === "secret") {
         // Outside the transaction so failed attempts persist for the lockout.
         available($l);
         proof($l, $b["proof"] ?? null);
     }
-    return tx(function () use ($l, $b, $a) {
+    return tx(function () use ($l, $b, $a, $tok) {
         $l = sql("SELECT * FROM links WHERE id=?", [$l["id"]])->fetch();
         available($l);
         if ($l["kind"] === "deposit") {
@@ -412,19 +420,29 @@ function authorize(array $l, array $b, ?array $a = null): array
             )->fetch();
         }
         check((bool) $u, 410, "unavailable");
-        check(
-            $l["kind"] === "secret"
-                ? $l["used"] < $l["max_uses"]
-                : $u["used"] < 1,
-            410,
-            "unavailable",
-        );
+        if ($tok !== null) {
+            // Each recipient's personal link opens exactly once, whatever the others do.
+            check(
+                sql("UPDATE link_tokens SET used=1 WHERE token_hash=? AND used=0", [$tok])->rowCount() === 1,
+                410,
+                "unavailable",
+            );
+        } else {
+            check(
+                $l["kind"] === "secret"
+                    ? $l["used"] < $l["max_uses"]
+                    : $u["used"] < 1,
+                410,
+                "unavailable",
+            );
+        }
         if ($l["kind"] === "secret") {
+            // Consumed only when the pool is spent and no personal link is still waiting.
             sql(
-                "UPDATE links SET used=used+1,status=CASE WHEN used+1>=max_uses THEN 'CONSUMED' ELSE status END WHERE id=?",
+                "UPDATE links SET used=used+1,status=CASE WHEN used+1>=max_uses AND NOT EXISTS(SELECT 1 FROM link_tokens t WHERE t.link_id=links.id AND t.used=0) THEN 'CONSUMED' ELSE status END WHERE id=?",
                 [$l["id"]],
             );
-            if ($l["used"] + 1 >= $l["max_uses"]) {
+            if (sql("SELECT status FROM links WHERE id=?", [$l["id"]])->fetchColumn() === "CONSUMED") {
                 event("consumed", $l);
             }
         }
@@ -765,10 +783,9 @@ function sendLinkMail(array $a, array $b): int
         check(strlen($x) <= 254 && filter_var($x, FILTER_VALIDATE_EMAIL) !== false);
     }
     $remind = ($b["remind"] ?? false) === true;
-    if (($b["copy"] ?? false) === true) {
-        $to[] = strtolower($a["email"]);
-        $to = array_values(array_unique($to));
-    }
+    $self = strtolower($a["email"]);
+    $copy = ($b["copy"] ?? false) === true;
+    $people = $to;
     $message = (string) ($b["message"] ?? "");
     check(mb_strlen($message) <= 500 && !preg_match('/[\x00-\x08\x0b-\x1f<>]/u', $message));
     $lang = normLang($b["lang"] ?? "");
@@ -788,32 +805,49 @@ function sendLinkMail(array $a, array $b): int
         "quota",
     );
     require_once __DIR__ . "/Jobs.php";
-    [$subject, $html] = linkInvitationMail($l, $a["email"], trim($message), $lang, substr($url, strlen($base)));
-    sql(
-        "INSERT INTO settings(key,value,updated) VALUES(?,?,?)",
-        [
-            "outbox:" . id(),
-            sealBox(json_encode(["to" => $to, "subject" => $subject, "html" => $html, "reply" => $a["email"], "from" => $a["email"] . " · " . settings()["mailFromName"], "done" => [], "tries" => 0, "next" => 0, "link" => $l["id"]], JSON_THROW_ON_ERROR)),
-            time(),
-        ],
-    );
-    if ($remind) {
-        $people = array_values(array_diff($to, [strtolower($a["email"])]));
-        $prefix = ["fr" => "Rappel : ", "en" => "Reminder: ", "es" => "Recordatorio: ", "sk" => "Pripomienka: "][$lang];
+    $prefix = ["fr" => "Rappel : ", "en" => "Reminder: ", "es" => "Recordatorio: ", "sk" => "Pripomienka: "][$lang];
+    $queue = function (array $dest, string $path, ?string $tok, bool $withReminder) use ($a, $l, $message, $lang, $prefix) {
+        [$subject, $html] = linkInvitationMail($l, $a["email"], trim($message), $lang, $path);
+        $box = fn(string $subj, array $extra) => sealBox(json_encode(["to" => $dest, "subject" => $subj, "html" => $html, "reply" => $a["email"], "from" => $a["email"] . " · " . settings()["mailFromName"], "done" => [], "tries" => 0, "next" => 0, "link" => $l["id"]] + $extra, JSON_THROW_ON_ERROR));
+        sql("INSERT INTO settings(key,value,updated) VALUES(?,?,?)", ["outbox:" . id(), $box($subject, []), time()]);
         $due = time() + 86400;
-        if ($people && $l["expires"] > $due + 3600) {
+        if ($withReminder && $l["expires"] > $due + 3600) {
             sql(
                 "INSERT INTO settings(key,value,updated) VALUES(?,?,?)",
-                [
-                    "remind:" . sprintf("%010d", $due) . ":" . id(),
-                    sealBox(json_encode(["to" => $people, "subject" => $prefix . $subject, "html" => $html, "reply" => $a["email"], "from" => $a["email"] . " · " . settings()["mailFromName"], "done" => [], "tries" => 0, "next" => 0, "link" => $l["id"], "unused" => true], JSON_THROW_ON_ERROR)),
-                    time(),
-                ],
+                ["remind:" . sprintf("%010d", $due) . ":" . id(), $box($prefix . $subject, ["unused" => true] + ($tok !== null ? ["tok" => hashToken($tok)] : [])), time()],
             );
+        }
+    };
+    $plain = substr($url, strlen($base));
+    if ($l["kind"] === "secret") {
+        // One personal, single-use link per recipient: nobody can use up the others' openings.
+        check(
+            (int) sql("SELECT COUNT(*) FROM link_tokens WHERE link_id=?", [$l["id"]])->fetchColumn() + count($people) <= 25,
+            429,
+            "quota",
+        );
+        tx(function () use ($people, $l, $m, $queue, $remind) {
+            foreach ($people as $x) {
+                $t = token();
+                sql("INSERT INTO link_tokens(token_hash,link_id) VALUES(?,?)", [hashToken($t), $l["id"]]);
+                $queue([$x], "/s/" . $t . ($m[3] ?? ""), $t, $remind);
+            }
+            sql(
+                "UPDATE links SET max_uses=MAX(max_uses,used+(SELECT COUNT(*) FROM link_tokens t WHERE t.link_id=links.id AND t.used=0)) WHERE id=?",
+                [$l["id"]],
+            );
+        });
+        if ($copy) {
+            $queue([$self], $plain, null, false);
+        }
+    } else {
+        $queue($people, $plain, null, $remind);
+        if ($copy) {
+            $queue([$self], $plain, null, false);
         }
     }
     event("link_emailed", $l);
-    return count($to);
+    return count(array_unique(array_merge($people, $copy ? [$self] : [])));
 }
 function linkTimeline(string $id, ?array $a): array
 {

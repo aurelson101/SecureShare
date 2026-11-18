@@ -1775,3 +1775,77 @@ body.dark .status.ok {
 .result > button {
   justify-self: start;
 }
+#privacy .lead {
+  font-size: 1.08rem;
+  color: var(--muted);
+  margin-top: 0;
+}
+#privacy .glance {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+  gap: 0.9rem;
+  margin: 1.4rem 0 0.6rem;
+}
+#privacy .glance-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 1rem 1.1rem;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--field);
+}
+#privacy .glance-item strong {
+  color: var(--blue);
+}
+#privacy .glance-item span {
+  color: var(--muted);
+  font-size: 0.92rem;
+}
+#privacy section h2 {
+  margin-top: 1.8rem;
+}
+#privacy ul {
+  padding-left: 1.2rem;
+  margin: 0.4rem 0;
+}
+#privacy li {
+  margin: 0.45rem 0;
+}
+#privacy .table-wrap {
+  overflow-x: auto;
+}
+#privacy table td,
+#privacy table th {
+  vertical-align: top;
+  text-align: left;
+}
+#privacy table {
+  white-space: normal;
+}
+#privacy table td:first-child {
+  font-weight: 600;
+}
+@media (max-width: 650px) {
+  #privacy table tr:first-child {
+    display: none;
+  }
+  #privacy table td {
+    display: block;
+    text-align: start;
+    padding: 0.3rem 1rem;
+    border: 0;
+  }
+  #privacy table td::before {
+    content: attr(data-label);
+    display: block;
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    font-weight: 700;
+  }
+  #privacy table td:first-child {
+    padding-top: 0.7rem;
+  }
+}
