@@ -1670,6 +1670,7 @@ async function receive(kind, token) {
   if (kind === "s") return revealPage(meta, token);
   return recoveryPage(meta, token);
 }
+const fetched = new Map();
 async function retrieve(token, key, form) {
   const output = await request("/api/public/transfers/" + token + "/manifest");
   let manifest;
@@ -1694,13 +1695,17 @@ async function retrieve(token, key, form) {
     note = el("p", { class: "status", role: "status" }),
     tick = progressUi(bar, note),
     sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+    have = fetched.get(token) || fetched.set(token, new Map()).get(token),
     results = [];
-  let finished = 0;
+  // Chunks already received by an earlier attempt are kept: a retry only fetches the missing ones.
+  let finished = have.size;
   if (total > 8) form.append(bar, note);
   try {
     for (const meta of manifest.files) {
       // One chunk: retried on network errors and server hiccups, fatal when the transfer is gone.
       const get = async (i) => {
+        const cached = have.get(meta.id + ":" + i);
+        if (cached) return cached;
         for (let attempt = 0; ; attempt++) {
           let buffer;
           try {
@@ -1709,49 +1714,43 @@ async function retrieve(token, key, form) {
             if (!response.ok) throw new Error("retry");
             buffer = await response.arrayBuffer();
           } catch (e) {
-            if (e.message === "unavailable" || attempt >= 5) throw new Error("unavailable");
+            if (e.message === "unavailable" || attempt >= 9) throw new Error("unavailable");
             while (!navigator.onLine) await sleep(1000);
-            await sleep(Math.min(15000, 500 * 2 ** attempt));
+            await sleep(Math.min(30000, 500 * 2 ** attempt));
             continue;
           }
           try {
-            return await C.decryptChunk(key, meta, i, buffer);
+            const blob = new Blob([await C.decryptChunk(key, meta, i, buffer)]);
+            have.set(meta.id + ":" + i, blob);
+            return blob;
           } catch {
             throw new Error("invalid_payload");
           }
         }
       };
-      // Four chunks in flight; finished leading chunks move into Blobs so the JS heap stays small.
-      const parts = new Array(meta.chunks),
-        blobs = [];
-      let buf = [],
-        next = 0,
-        flushed = 0,
+      // Four chunks in flight; each decrypted chunk is held as a Blob (managed by the browser).
+      let next = 0,
         failed = false;
       const worker = async () => {
         while (!failed && next < meta.chunks) {
           const i = next++;
           try {
-            parts[i] = await get(i);
+            if (!have.has(meta.id + ":" + i)) {
+              await get(i);
+              tick((++finished / total) * 100);
+            }
           } catch (e) {
             failed = true;
             throw e;
           }
-          tick((++finished / total) * 100);
-          while (parts[flushed]) {
-            buf.push(parts[flushed]);
-            parts[flushed++] = undefined;
-            if (buf.length >= 16) {
-              blobs.push(new Blob(buf));
-              buf = [];
-            }
-          }
         }
       };
       await Promise.all(Array.from({ length: Math.min(4, meta.chunks) }, worker));
-      if (buf.length) blobs.push(new Blob(buf));
       results.push({
-        blob: new Blob(blobs, { type: "application/octet-stream" }),
+        blob: new Blob(
+          Array.from({ length: meta.chunks }, (_, i) => have.get(meta.id + ":" + i)),
+          { type: "application/octet-stream" },
+        ),
         meta,
       });
     }
@@ -1759,6 +1758,7 @@ async function retrieve(token, key, form) {
     bar.remove();
     note.remove();
   }
+  fetched.delete(token);
   for (const r of results) {
     const meta = r.meta;
     delete r.meta;
@@ -1911,11 +1911,11 @@ async function pushPayload(
         );
         break;
       } catch (e) {
-        if (signal?.aborted || attempt >= 5 || fatal.includes(e.message)) throw e;
+        if (signal?.aborted || attempt >= 9 || fatal.includes(e.message)) throw e;
         while (!navigator.onLine)
           await new Promise((r) => setTimeout(r, 1000));
         await new Promise((r) =>
-          setTimeout(r, Math.min(15000, 500 * 2 ** attempt)),
+          setTimeout(r, Math.min(30000, 500 * 2 ** attempt)),
         );
       }
     }
