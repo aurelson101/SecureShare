@@ -1,0 +1,26 @@
+# Requires Docker Compose >=2.24.4 for !override.
+services:
+  nginx:
+    ports: !override ["80:8080", "443:8443"]
+    environment:
+      TLS_MODE: standalone
+      TLS_DOMAIN: ${TLS_DOMAIN:?Configure TLS_DOMAIN}
+    volumes: [./certs:/certs:ro, ./acme:/acme:ro]
+  certbot-renew:
+    image: certbot/dns-ovh:v5.8.0@sha256:f54af9ded390f35c81a33f99a8f90a7a86879ca7f0a2163aa5568c51bc1aa594
+    user: "0:101"
+    restart: unless-stopped
+    entrypoint: [/bin/sh, /renew-loop.sh]
+    volumes:
+      [
+        ./certs:/etc/letsencrypt,
+        ./acme:/var/www/acme,
+        ./scripts/certificate-permissions.sh:/hooks/certificate-permissions.sh:ro,
+        ./docker/certbot/renew-loop.sh:/renew-loop.sh:ro,
+      ]
+    secrets: [ovh_credentials]
+    networks: [egress]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging:
+      options: { max-size: 10m, max-file: "5" }

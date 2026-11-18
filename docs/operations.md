@@ -1,0 +1,67 @@
+# Operations, maintenance and recovery
+
+Run commands from `/opt/secureshare`. If the verified offline OAuth image is used, add `-f compose.yaml -f compose.offline.yaml` consistently to Compose lifecycle commands. Add the standalone override only on a dedicated TLS host.
+
+## Routine checks
+
+```sh
+sudo docker compose ps
+sudo docker compose exec worker php scripts/console.php health
+sudo docker compose exec worker php scripts/console.php jobs
+sudo docker compose exec worker php scripts/console.php cleanup
+sudo docker compose exec worker php scripts/console.php report-preview > /root/secureshare-report.html
+```
+
+Reports contain operational email addresses; keep previews private. Health checks cover process readiness, proxy/OAuth readiness and worker heartbeat. They do not replace a fresh SSO login or actual decrypted download test. Worker failures are logged with sanitized job identifiers, not user contents.
+
+The worker ticks every 30 seconds. Cleanup and monitoring run every five minutes. Maintenance runs every night after 03:30 in `APP_TIMEZONE`: verified database backup (the three newest are kept), integrity check, WAL checkpoint, ANALYZE/optimize and space-aware reclamation. It takes an exclusive maintenance gate and retries when active requests prevent safe maintenance. Active ciphertext is never deleted simply to reduce storage pressure. No initial healthy-storage recovery alert is sent.
+
+On a shared host install `docker/worker/secureshare-watch.{service,timer}` in `/etc/systemd/system/`, reload systemd and enable `secureshare-watch.timer`. This host-level check can notify through a separate short-lived worker invocation if the normal worker fails. It still depends on Docker, networking and Graph being available; monitor the host externally as well. Logs rotate per stream; see SECURITY.md for retention limits.
+
+## Backup and restore
+
+```sh
+sudo docker compose exec worker php scripts/console.php backup
+```
+
+This produces a tar under `/data/backups/` with a consistent SQLite snapshot, active unexpired ciphertext and a SHA256 manifest. The application temporarily excludes writes while collecting it. Copy the archive and separately protect `.env` and secrets using an encrypted operator backup destination. Keys in recipient/creator URL fragments are **not** recoverable from the server backup.
+
+To restore, stop incoming traffic and services using the target data directory. Use a **new empty directory**, owned by UID 10001; never overwrite the live directory. Mount that directory at `/data` and the trusted archive read-only, and run the same application image:
+
+```sh
+sudo docker run --rm --network none --read-only --user 10001:10001   --tmpfs /tmp:rw,noexec,nosuid,size=64m,uid=10001,gid=10001   -e DATA_DIR=/data -v /srv/restore-empty:/data   -v /srv/backup:/backup:ro --entrypoint php secureshare-app:1.0.0   scripts/console.php restore /backup/full-backup.tar --empty-directory-only
+```
+
+The restore verifies entry names, rejects links/traversal, checks hashes and SQLite integrity. Preserve the original live data directory for rollback. After a successful restore, run cleanup with the original configuration before exposing the new directory; test representative shares. An archive is sensitive even though payloads are encrypted. Independent backup retention can outlast online expiration; document this explicitly.
+
+## Update and rollback
+
+1. Record running image IDs and Compose versions. Tag the currently running application/Nginx images with a unique rollback tag; retain the matching source/configuration. Make and verify a full backup.
+2. Review image changes and update immutable digests intentionally. Build new app/Nginx images without removing the running ones. Run backend/crypto/browser tests against isolated data and test configuration.
+3. Recreate **only this Compose project**. Never run `docker compose down -v`, global image pruning, or restart another application's stack.
+4. Validate health, HTTPS, anonymous authorization, fresh login, a share/deposit and worker jobs. Check error logs without printing URLs/tokens.
+5. On failure, deploy the retained source/Compose with the recorded old image tags. Do not restore a database snapshot casually: it may resurrect old use counts. Restore into a fresh directory only when needed, with traffic stopped and explicit recovery checks.
+
+The host renewal timer is for the shared-host deployment; standalone uses its Certbot renewal loop. Test challenge configuration in staging. A renewal failure is reported through the shared-host script when Graph is available, and certificate expiry is checked daily. The standalone loop logs renewal failure and retries; external monitoring must observe its logs as well as expiry.
+
+## Troubleshooting
+
+- Login redirects to an internal port: retain `absolute_redirect off` in the child Nginx configuration; use the public HTTPS callback in Entra.
+- Sign-in assignment error: check enterprise-app assignment and Conditional Access, not application passwords.
+- External clients cannot connect: check public DNS, public-IP binding, both subnet/NIC firewall rules and the listener on TCP 443. Internal success alone is insufficient.
+- `storage_full`: check free bytes, quota reservations, inode pressure and abandoned-upload cleanup. Do not bypass the guard.
+- `AMBIGUOUS` mail: check Exchange trace before any manual resend.
+- Lost private recovery link: the server cannot reconstruct the key. Restore the creator's password-protected recovery export if one was retained.
+- Browser after an update: refresh the page; static assets may remain cached for up to an hour. Do not refresh a one-use decrypted view before saving needed files.
+
+## Rotating the application key
+
+```sh
+sudo COMPOSE="docker compose" ./scripts/rotate-key.sh     # add -f overrides to COMPOSE if you use them
+```
+
+The script keeps the previous key as `secrets/app_key.old-<date>`; verify the service (health, a login, the audit chain button in the console) and then `shred -u` that file. A failed run leaves the original key in place and restarts the stack.
+
+## Time zone and sender name
+
+Set `APP_TIMEZONE` (for example `Europe/Paris`) for report periods and e-mail dates, and `MAIL_FROM_NAME` for the default sender display name (the console setting overrides it).

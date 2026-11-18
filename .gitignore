@@ -1,0 +1,14 @@
+/.env
+/secrets/
+/storage/
+/logs/
+/certs/
+/acme/
+/backups/
+/test-results/
+*.pem
+*.key
+*.sqlite*
+
+/node_modules/
+/playwright-report/

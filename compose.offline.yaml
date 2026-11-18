@@ -1,0 +1,4 @@
+services:
+  oauth2-proxy:
+    image: secureshare-oauth2-proxy:v7.15.5
+    pull_policy: never

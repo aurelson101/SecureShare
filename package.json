@@ -1,0 +1,13 @@
+{
+  "name": "secureshare-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/crypto.test.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0",
+    "@prettier/plugin-php": "0.26.0",
+    "prettier": "3.8.5"
+  }
+}

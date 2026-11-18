@@ -1,0 +1,6 @@
+[Unit]
+Description=Renew SecureShare certificate and reload the shared host gateway
+After=docker.service network-online.target
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /opt/secureshare/scripts/renew-certificates.sh

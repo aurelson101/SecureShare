@@ -1,0 +1,906 @@
+<?php
+declare(strict_types=1);
+ob_start();
+$dir =
+    getenv("SS_TEST_DIR") ?:
+    sys_get_temp_dir() . "/secureshare-test-" . bin2hex(random_bytes(6));
+if (!is_dir($dir)) {
+    mkdir($dir, 0700, true);
+}
+putenv("DATA_DIR=" . $dir);
+putenv("APP_ENV=test");
+putenv("SS_TEST_DIR=" . $dir);
+putenv("PUBLIC_URL=http://localhost");
+putenv("APP_TIMEZONE=Europe/Paris");
+if (!is_file($dir . "/key")) {
+    file_put_contents($dir . "/key", bin2hex(random_bytes(32)));
+}
+putenv("APP_KEY_FILE=" . $dir . "/key");
+require __DIR__ . "/../app/bootstrap.php";
+require __DIR__ . "/../app/Jobs.php";
+require __DIR__ . "/../app/Backup.php";
+use function SecureShare\{
+    db,
+    sql,
+    token,
+    create,
+    link,
+    reserve,
+    complete,
+    authorize,
+    transfer,
+    chunk,
+    id,
+    objectPath,
+    revoke,
+    cleanup,
+    previousWeek,
+    report,
+    maintenance,
+    actor,
+    checkCsrf,
+    csrf,
+};
+use SecureShare\ApiError;
+if (($argv[1] ?? "") === "race") {
+    try {
+        authorize(link($argv[2]), []);
+        exit(0);
+    } catch (ApiError $e) {
+        exit($e->status === 410 ? 10 : 20);
+    }
+}
+$count = 0;
+function test(string $name, callable $fn): void
+{
+    global $count;
+    $fn();
+    $count++;
+    echo "PASS $name\n";
+}
+function eq(mixed $a, mixed $b): void
+{
+    if ($a !== $b) {
+        throw new RuntimeException(
+            "Assertion failed: " . json_encode([$a, $b]),
+        );
+    }
+}
+function rejects(callable $fn, int $status): void
+{
+    try {
+        $fn();
+    } catch (ApiError $e) {
+        eq($e->status, $status);
+        return;
+    }
+    throw new RuntimeException("Expected rejection");
+}
+$a = ["id" => "alice", "email" => "alice@example.test"];
+$b = ["id" => "bob", "email" => "bob@example.test"];
+function newLink(array $extra = []): array
+{
+    global $a;
+    $t = token();
+    $body = array_replace_recursive(
+        [
+            "kind" => "secret",
+            "token" => $t,
+            "crypto" => [
+                "v" => 1,
+                "salt" => base64_encode(random_bytes(16)),
+                "password" => false,
+            ],
+            "limit" => 1,
+            "expiresIn" => 86400,
+        ],
+        $extra,
+    );
+    create($body, $a);
+    return [$t, link($t)];
+}
+function ready(array $l, array $files = []): array
+{
+    $u = reserve($l, [
+        "manifest" => base64_encode(random_bytes(64)),
+        "files" => $files,
+    ]);
+    foreach ($files as $f) {
+        for ($i = 0; $i < $f["chunks"]; $i++) {
+            chunk(
+                $u["uploadToken"],
+                $f["id"],
+                $i,
+                str_repeat("c", (int) ($f["bytes"] / $f["chunks"])),
+            );
+        };
+    }
+    complete($u["uploadToken"]);
+    return $u;
+}
+test(
+    "database integrity and prepared statements",
+    fn() => eq(db()->query("PRAGMA integrity_check")->fetchColumn(), "ok"),
+);
+test("token entropy and malformed tokens", function () {
+    eq(strlen(token()), 43);
+    rejects(fn() => link("../secret"), 404);
+});
+[$t, $l] = newLink();
+$u = ready($l);
+test("GET-style metadata does not consume a retrieval", function () use ($t) {
+    link($t);
+    link($t);
+    eq(link($t)["used"], 0);
+});
+$s = authorize(link($t), []);
+test(
+    "one retrieval is atomic and subsequent sessions are blocked",
+    function () use ($t, $s) {
+        eq(link($t)["used"], 1);
+        rejects(fn() => authorize(link($t), []), 410);
+        eq(transfer($s["transferToken"])["state"], "ACTIVE");
+    },
+);
+test("active transfers survive cleanup", function () use ($u) {
+    cleanup();
+    eq(
+        sql("SELECT state FROM uploads WHERE id=?", [$u["id"]])->fetchColumn(),
+        "COMPLETE",
+    );
+});
+test("consumed payload removed after active session expires", function () use (
+    $u,
+) {
+    sql("UPDATE transfers SET expires=0 WHERE upload_id=?", [$u["id"]]);
+    cleanup();
+    eq(
+        sql("SELECT state FROM uploads WHERE id=?", [$u["id"]])->fetchColumn(),
+        "DELETED",
+    );
+});
+test("wrong password does not consume a retrieval", function () {
+    [$t, $l] = newLink([
+        "crypto" => ["password" => true],
+        "proof" => base64_encode(str_repeat("p", 32)),
+    ]);
+    $u = reserve($l, [
+        "manifest" => base64_encode(random_bytes(64)),
+        "proof" => base64_encode(str_repeat("p", 32)),
+    ]);
+    complete($u["uploadToken"]);
+    rejects(fn() => authorize(link($t), ["proof" => "wrong"]), 403);
+    eq(link($t)["used"], 0);
+    authorize(link($t), ["proof" => base64_encode(str_repeat("p", 32))]);
+});
+test("N-use links enforce the configured limit", function () {
+    [$t, $l] = newLink(["limit" => 2]);
+    ready($l);
+    authorize(link($t), []);
+    authorize(link($t), []);
+    rejects(fn() => authorize(link($t), []), 410);
+});
+test("expiration and revocation reject new access", function () use ($a) {
+    [$t, $l] = newLink();
+    ready($l);
+    sql("UPDATE links SET expires=0 WHERE id=?", [$l["id"]]);
+    rejects(fn() => authorize(link($t), []), 410);
+    [$t, $l] = newLink();
+    ready($l);
+    revoke($l["id"], $a);
+    rejects(fn() => authorize(link($t), []), 410);
+    cleanup();
+    eq(link($t)["status"], "DELETED");
+});
+test("ownership cannot be forged", function () use ($b) {
+    [$t, $l] = newLink();
+    rejects(fn() => revoke($l["id"], $b), 404);
+});
+test("chunks are bounded, idempotent and collision safe", function () {
+    [$t, $l] = newLink();
+    $oid = id();
+    $u = reserve($l, [
+        "manifest" => base64_encode(random_bytes(64)),
+        "files" => [["id" => $oid, "bytes" => 32, "chunks" => 1]],
+    ]);
+    chunk($u["uploadToken"], $oid, 0, str_repeat("a", 32));
+    chunk($u["uploadToken"], $oid, 0, str_repeat("a", 32));
+    rejects(
+        fn() => chunk($u["uploadToken"], $oid, 0, str_repeat("b", 32)),
+        409,
+    );
+    rejects(
+        fn() => chunk($u["uploadToken"], $oid, 1, str_repeat("a", 32)),
+        404,
+    );
+    complete($u["uploadToken"]);
+    eq(file_get_contents(objectPath($oid, 0)), str_repeat("a", 32));
+});
+test("incomplete uploads cannot become active", function () {
+    [$t, $l] = newLink();
+    $u = reserve($l, [
+        "manifest" => base64_encode(random_bytes(64)),
+        "files" => [["id" => id(), "bytes" => 32, "chunks" => 1]],
+    ]);
+    rejects(fn() => complete($u["uploadToken"]), 409);
+});
+test("paths and oversized uploads are rejected", function () {
+    rejects(fn() => objectPath("../../root", 0), 404);
+    [$t, $l] = newLink();
+    rejects(
+        fn() => reserve($l, [
+            "manifest" => base64_encode(random_bytes(64)),
+            "files" => [["id" => id(), "bytes" => 9999999999, "chunks" => 1]],
+        ]),
+        400,
+    );
+});
+test(
+    "public deposit quotas and private ownership are independent",
+    function () use ($a, $b) {
+        $recovery = token();
+        [$t, $l] = newLink([
+            "kind" => "deposit",
+            "recoveryToken" => $recovery,
+            "crypto" => [
+                "publicKey" => [
+                    "kty" => "RSA",
+                    "e" => "AQAB",
+                    "n" => str_repeat("A", 512),
+                ],
+            ],
+        ]);
+        $u = reserve($l, [
+            "manifest" => base64_encode(random_bytes(64)),
+            "wrappedKey" => base64_encode(random_bytes(384)),
+        ]);
+        rejects(
+            fn() => reserve($l, [
+                "manifest" => base64_encode(random_bytes(64)),
+                "wrappedKey" => base64_encode(random_bytes(384)),
+            ]),
+            409,
+        );
+        complete($u["uploadToken"]);
+        rejects(
+            fn() => authorize(
+                link($recovery, true),
+                ["uploadId" => $u["id"]],
+                $b,
+            ),
+            404,
+        );
+        $s = authorize(link($recovery, true), ["uploadId" => $u["id"]], $a);
+        eq(strlen($s["wrappedKey"]), 512);
+        rejects(
+            fn() => authorize(
+                link($recovery, true),
+                ["uploadId" => $u["id"]],
+                $a,
+            ),
+            410,
+        );
+    },
+);
+test("two PHP processes cannot both consume the last retrieval", function () {
+    [$t, $l] = newLink();
+    ready($l);
+    $procs = [];
+    foreach ([1, 2] as $_) {
+        $procs[] = proc_open(
+            [PHP_BINARY, __FILE__, "race", $t],
+            [1 => ["pipe", "w"], 2 => ["pipe", "w"]],
+            $pipes,
+        );
+    }
+    $exits = array_map("proc_close", $procs);
+    sort($exits);
+    eq($exits, [0, 10]);
+});
+test("anonymous employee actions are rejected", function () {
+    unset($_SERVER["HTTP_X_AUTH_REQUEST_USER"]);
+    rejects(fn() => actor(), 401);
+});
+test("CSRF requires correct origin, cookie, signature and header", function () {
+    $_SERVER["HTTP_ORIGIN"] = "http://localhost";
+    $_COOKIE["ss_csrf"] = "invalid";
+    $_SERVER["HTTP_X_CSRF_TOKEN"] = "invalid";
+    rejects(fn() => checkCsrf(), 403);
+    $v = csrf();
+    $_COOKIE["ss_csrf"] = $v;
+    $_SERVER["HTTP_X_CSRF_TOKEN"] = $v;
+    checkCsrf();
+    $_SERVER["HTTP_ORIGIN"] = "http://evil.example";
+    rejects(fn() => checkCsrf(), 403);
+});
+test("abandoned uploads and orphaned files are removed", function () {
+    [$t, $l] = newLink();
+    $u = reserve($l, ["manifest" => base64_encode(random_bytes(64))]);
+    sql("UPDATE uploads SET expires=0 WHERE id=?", [$u["id"]]);
+    if (!is_dir($GLOBALS["dir"] . "/objects")) {
+        mkdir($GLOBALS["dir"] . "/objects");
+    }
+    $path = $GLOBALS["dir"] . "/objects/tmp-" . id();
+    file_put_contents($path, "ciphertext");
+    touch($path, time() - 4000);
+    cleanup();
+    eq(is_file($path), false);
+    eq(
+        sql("SELECT state FROM uploads WHERE id=?", [$u["id"]])->fetchColumn(),
+        "DELETED",
+    );
+});
+test(
+    "report periods handle Europe/Paris daylight saving transitions",
+    function () {
+        [$start, $end] = previousWeek(
+            new DateTimeImmutable(
+                "2026-10-26T12:00:00",
+                new DateTimeZone("Europe/Paris"),
+            ),
+        );
+        eq($end->getTimestamp() - $start->getTimestamp(), 169 * 3600);
+        [$start, $end] = previousWeek(
+            new DateTimeImmutable(
+                "2026-03-30T12:00:00",
+                new DateTimeZone("Europe/Paris"),
+            ),
+        );
+        eq($end->getTimestamp() - $start->getTimestamp(), 167 * 3600);
+    },
+);
+test(
+    "report escapes identities and never includes keys or full URLs",
+    function () {
+        sql("INSERT INTO events(id,at,event,link_id,email,kind,bytes) VALUES(?,?,?,?,?,?,?)", [
+            id(),
+            time() - 100,
+            "link_created",
+            id(),
+            "<script>alert(1)</script>",
+            "secret",
+            0,
+        ]);
+        $end = new DateTimeImmutable("tomorrow");
+        $start = $end->modify("-7 days");
+        $r = report($start, $end);
+        eq(str_contains($r["html"], "<script>"), false);
+        eq(str_contains($r["html"], "&lt;script&gt;"), true);
+        eq(str_contains($r["html"], "#k="), false);
+    },
+);
+test(
+    "monthly maintenance uses a consistent verified SQLite backup",
+    function () {
+        $result = maintenance();
+        eq($result["integrity"], "ok");
+        eq(is_file($GLOBALS["dir"] . "/backups/" . $result["backup"]), true);
+    },
+);
+
+test(
+    "full backups restore database and ciphertext into a fresh directory",
+    function () {
+        [$t, $l] = newLink(["limit" => 2]);
+        $oid = id();
+        $u = ready($l, [["id" => $oid, "bytes" => 32, "chunks" => 1]]);
+        $archive = SecureShare\fullBackup();
+        $target = $GLOBALS["dir"] . "/restored";
+        mkdir($target, 0700);
+        $process = proc_open(
+            [
+                PHP_BINARY,
+                __DIR__ . "/../scripts/console.php",
+                "restore",
+                $archive,
+                "--empty-directory-only",
+            ],
+            [1 => ["pipe", "w"], 2 => ["pipe", "w"]],
+            $pipes,
+            null,
+            array_merge(getenv(), ["DATA_DIR" => $target]),
+        );
+        $stdout = stream_get_contents($pipes[1]);
+        $stderr = stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        $exit = proc_close($process);
+        if ($exit !== 0) {
+            throw new RuntimeException($stderr);
+        }
+        eq(json_decode($stdout, true)["restored"], true);
+        eq(
+            file_get_contents($target . "/objects/" . $oid . ".0.bin"),
+            str_repeat("c", 32),
+        );
+        $db = new SQLite3($target . "/share.sqlite", SQLITE3_OPEN_READONLY);
+        eq($db->querySingle("PRAGMA integrity_check"), "ok");
+        $db->close();
+    },
+);
+test(
+    "scheduled jobs deduplicate success and respect Graph Retry-After",
+    function () {
+        putenv("GRAPH_ENABLED=true");
+        $calls = 0;
+        $name = "mock-mail:" . id();
+        SecureShare\job(
+            $name,
+            function () use (&$calls) {
+                $calls++;
+                return ["status" => 202];
+            },
+            true,
+        );
+        SecureShare\job(
+            $name,
+            function () use (&$calls) {
+                $calls++;
+                return ["status" => 202];
+            },
+            true,
+        );
+        eq($calls, 1);
+        $name = "mock-throttle:" . id();
+        SecureShare\job(
+            $name,
+            fn() => ["status" => 429, "retryAfter" => 1200],
+            true,
+        );
+        eq(
+            sql("SELECT state FROM jobs WHERE name=?", [$name])->fetchColumn(),
+            "RETRY",
+        );
+        if (
+            (int) sql("SELECT next_attempt FROM jobs WHERE name=?", [
+                $name,
+            ])->fetchColumn() <
+            time() + 1190
+        ) {
+            throw new RuntimeException("Retry-After ignored");
+        }
+        putenv("GRAPH_ENABLED=false");
+    },
+);
+test(
+    "ambiguous mail results never trigger an automatic duplicate",
+    function () {
+        putenv("GRAPH_ENABLED=true");
+        $name = "mock-ambiguous:" . id();
+        SecureShare\job(
+            $name,
+            fn() => throw new RuntimeException("network timeout"),
+            true,
+        );
+        eq(
+            sql("SELECT state FROM jobs WHERE name=?", [$name])->fetchColumn(),
+            "AMBIGUOUS",
+        );
+        $calls = 0;
+        SecureShare\job(
+            $name,
+            function () use (&$calls) {
+                $calls++;
+                return ["status" => 202];
+            },
+            true,
+        );
+        eq($calls, 0);
+        putenv("GRAPH_ENABLED=false");
+    },
+);
+
+test("notification queue is created only for completed external actions", function () {
+    $l = ["id" => id(), "email" => "owner@example.test", "kind" => "secret"];
+    $before = (int) sql("SELECT COUNT(*) FROM jobs WHERE name LIKE 'notification:%'")->fetchColumn();
+    SecureShare\event("retrieval_client_ack", $l);
+    SecureShare\event("retrieval_authorized", $l);
+    $l["kind"] = "deposit";
+    SecureShare\event("retrieval_client_ack", $l);
+    SecureShare\event("deposit_complete", $l);
+    eq((int) sql("SELECT COUNT(*) FROM jobs WHERE name LIKE 'notification:%'")->fetchColumn(), $before + 2);
+});
+
+test("archive keeps only the ten newest inactive links per owner", function () {
+    $o = ["id" => "archiver", "email" => "archiver@example.test"];
+    for ($i = 0; $i < 13; $i++) {
+        sql("INSERT INTO links(id,token_hash,recovery_hash,owner,email,kind,status,created,expires,max_uses,used,title,instructions,password_hash,crypto,deleted) VALUES(?,?,NULL,?,?,'secret','DELETED',?,?,1,0,'','',NULL,'{}',?)", [id(), hash("sha256", id()), $o["id"], $o["email"], 1000 + $i, 2000, time()]);
+    }
+    create(["kind" => "secret", "token" => token(), "crypto" => ["v" => 1, "salt" => base64_encode(random_bytes(16)), "password" => false], "limit" => 1, "expiresIn" => 86400], $o);
+    cleanup();
+    eq((int) sql("SELECT COUNT(*) FROM links WHERE owner='archiver' AND status='DELETED'")->fetchColumn(), 10);
+    eq((int) sql("SELECT MIN(created) FROM links WHERE owner='archiver' AND status='DELETED'")->fetchColumn(), 1003);
+    eq((int) sql("SELECT COUNT(*) FROM links WHERE owner='archiver' AND status<>'DELETED'")->fetchColumn(), 1);
+});
+test("server backups never exceed three files", function () {
+    $dir = $GLOBALS["dir"] . "/backups";
+    if (!is_dir($dir)) {
+        mkdir($dir, 0700, true);
+    }
+    for ($i = 0; $i < 5; $i++) {
+        $f = $dir . "/sqlite-2099010" . $i . "-000000.sqlite";
+        file_put_contents($f, "x");
+        touch($f, time() + 100 + $i);
+    }
+    SecureShare\pruneBackups();
+    eq(count(glob($dir . "/*")), 3);
+    eq(is_file($dir . "/sqlite-20990100-000000.sqlite"), false);
+    eq(is_file($dir . "/sqlite-20990104-000000.sqlite"), true);
+});
+test("admin role comes only from the configured Entra group id", function () {
+    $_SERVER["HTTP_X_AUTH_REQUEST_USER"] = "u1";
+    $_SERVER["HTTP_X_AUTH_REQUEST_GROUPS"] = "other, ABC-123";
+    putenv("ADMIN_GROUP_ID=abc-123");
+    eq(actor()["admin"], true);
+    $_SERVER["HTTP_X_AUTH_REQUEST_GROUPS"] = "other";
+    eq(actor()["admin"], false);
+    $_SERVER["HTTP_X_AUTH_REQUEST_GROUPS"] = "abc-123";
+    putenv("ADMIN_GROUP_ID=");
+    eq(actor()["admin"], false);
+    unset($_SERVER["HTTP_X_AUTH_REQUEST_USER"], $_SERVER["HTTP_X_AUTH_REQUEST_GROUPS"]);
+});
+test("owners can extend an active link, others cannot", function () use ($a, $b) {
+    [$t, $l] = newLink();
+    $new = SecureShare\extend($l["id"], $a, ["expiresIn" => 604800]);
+    eq($new > $l["expires"], true);
+    rejects(fn() => SecureShare\extend($l["id"], $b, ["expiresIn" => 604800]), 404);
+    rejects(fn() => SecureShare\extend($l["id"], $a, ["expiresIn" => 5]), 400);
+});
+test("repeated wrong link passwords are locked out", function () {
+    [$t, $l] = newLink(["crypto" => ["password" => true], "proof" => base64_encode(random_bytes(32))]);
+    for ($i = 0; $i < 10; $i++) {
+        rejects(fn() => reserve($l, ["proof" => "wrong"]), 403);
+    }
+    rejects(fn() => reserve($l, ["proof" => "wrong"]), 429);
+});
+
+test("admin settings are validated, applied to limits and branding", function () use ($a) {
+    SecureShare\adminSettingsPut($a, ["maxFileMB" => 5, "zip" => false, "accent" => "#112233", "appName" => "SecureShare Test"]);
+    $c = SecureShare\config();
+    eq($c["maxFileBytes"], 5 * 1048576);
+    eq($c["zip"], false);
+    eq(SecureShare\branding()["name"], "SecureShare Test");
+    eq(SecureShare\branding()["accent"], "#112233");
+    rejects(fn() => SecureShare\adminSettingsPut($a, ["maxFileMB" => 0]), 400);
+    rejects(fn() => SecureShare\adminSettingsPut($a, ["maxFileMB" => 5000]), 400);
+    rejects(fn() => SecureShare\adminSettingsPut($a, ["accent" => "red"]), 400);
+    rejects(fn() => SecureShare\adminSettingsPut($a, ["appName" => "<b>x</b>"]), 400);
+    rejects(fn() => SecureShare\adminSettingsPut($a, ["logo" => "data:image/svg+xml;base64,PHN2Zz4="]), 400);
+    rejects(fn() => SecureShare\adminSettingsPut($a, ["logo" => "data:image/png;base64," . base64_encode("not a png at all, sorry")]), 400);
+    $png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    SecureShare\adminSettingsPut($a, ["logo" => $png]);
+    eq(str_starts_with(SecureShare\branding()["logo"], "/api/public/logo"), true);
+    SecureShare\adminSettingsPut($a, ["logo" => "", "maxFileMB" => 100, "zip" => true, "accent" => "#0475bb", "appName" => "SecureShare"]);
+    eq(SecureShare\branding()["logo"], "");
+    eq(SecureShare\config()["maxFileBytes"], 100 * 1048576);
+});
+test("expiring unused links warn their creator once", function () {
+    [$t, $l] = newLink();
+    sql("UPDATE links SET status='ACTIVE',created=?,expires=? WHERE id=?", [time() - 86400, time() + 3000, $l["id"]]);
+    $before = (int) sql("SELECT COUNT(*) FROM jobs WHERE name LIKE 'notification:%'")->fetchColumn();
+    SecureShare\warnExpiring();
+    SecureShare\warnExpiring();
+    eq((int) sql("SELECT COUNT(*) FROM events WHERE event='expiry_warning' AND link_id=?", [$l["id"]])->fetchColumn(), 1);
+    eq((int) sql("SELECT COUNT(*) FROM jobs WHERE name LIKE 'notification:%'")->fetchColumn(), $before + 1);
+});
+test("notification e-mails are escaped and carry sign-in buttons", function () {
+    $html = SecureShare\mailLayout("<b>Titre</b>", ["Ligne <script>x</script>"], [["Se connecter", "/signin", true]], "note");
+    eq(str_contains($html, "<script>"), false);
+    eq(str_contains($html, "&lt;script&gt;"), true);
+    eq(str_contains($html, 'href="http://localhost/signin"'), true);
+    eq(str_contains($html, SecureShare\settings()["mailFromName"]), true);
+});
+
+test("links remember the creator language and notifications use it", function () use ($a) {
+    $body = fn(array $extra) => array_replace([
+        "kind" => "secret",
+        "token" => token(),
+        "crypto" => ["v" => 1, "salt" => base64_encode(random_bytes(16)), "password" => false],
+        "limit" => 1,
+        "expiresIn" => 86400,
+    ], $extra);
+    $en = $body(["lang" => "en"]);
+    create($en, $a);
+    eq(link($en["token"])["lang"], "en");
+    [$t2, $l2] = newLink();
+    eq($l2["lang"], "fr");
+    $bad = $body(["lang" => "de"]);
+    create($bad, $a);
+    eq(link($bad["token"])["lang"], "fr");
+    [$sFr, $hFr] = SecureShare\notificationMail("deposit_complete", "fr");
+    [$sEn, $hEn] = SecureShare\notificationMail("deposit_complete", "en");
+    eq(str_contains($sFr, "Vous avez reçu des fichiers"), true);
+    eq(str_contains($hFr, "Récupérer mes fichiers"), true);
+    eq(str_contains($hFr, '<html lang="fr">'), true);
+    eq(str_contains($sEn, "You received files"), true);
+    eq(str_contains($hEn, "Get my files"), true);
+    eq(str_contains($hEn, "Récupérer"), false);
+    eq(str_contains($hEn, '<html lang="en">'), true);
+    [$s3, $h3] = SecureShare\notificationMail("expiry_warning", "en");
+    eq(str_contains($h3, "Extend my link"), true);
+    [$s4, $h4] = SecureShare\notificationMail("retrieval_client_ack", "xx");
+    eq(str_contains($h4, '<html lang="fr">'), true);
+});
+test("profile language is stored per user and validated", function () use ($a, $b) {
+    eq(SecureShare\profileGet($a)["lang"], null);
+    SecureShare\profilePut($a, ["lang" => "en"]);
+    eq(SecureShare\profileGet($a)["lang"], "en");
+    eq(SecureShare\profileGet($b)["lang"], null);
+    rejects(fn() => SecureShare\profilePut($a, ["lang" => "xx"]), 400);
+});
+
+test("admin users, event filters, csv and link timelines", function () use ($a, $b) {
+    [$t, $l] = newLink();
+    $users = SecureShare\adminUsers();
+    eq(count($users) >= 1, true);
+    eq(count(SecureShare\linkTimeline($l["id"], $a)) >= 1, true);
+    rejects(fn() => SecureShare\linkTimeline($l["id"], $b), 404);
+    rejects(fn() => SecureShare\linkTimeline(str_repeat("0", 32), null), 404);
+    eq(count(SecureShare\linkTimeline($l["id"], null)) >= 1, true);
+    $ev = SecureShare\adminEvents(1, "", "link_created");
+    eq(count($ev["items"]) >= 1, true);
+    foreach ($ev["items"] as $r) {
+        eq($r["event"], "link_created");
+    }
+    eq(count(SecureShare\adminEvents(1, "no-such-%_user", "")["items"]), 0);
+    eq(SecureShare\csvCell("=1+1"), "\"'=1+1\"");
+    eq(SecureShare\csvCell('a"b'), '"a""b"');
+    $csv = SecureShare\adminEventsCsv("", "");
+    eq(str_starts_with($csv, "at,event,reference,email,kind,bytes
+"), true);
+});
+
+test("password links verify the proof, lock after 10 failures and notify", function () use ($a) {
+    $t = token();
+    $proofValue = base64_encode(random_bytes(32));
+    create(["kind" => "secret", "token" => $t, "limit" => 1, "expiresIn" => 3600, "proof" => $proofValue,
+        "crypto" => ["v" => 1, "salt" => base64_encode(random_bytes(16)), "password" => true]], $a);
+    $l = link($t);
+    eq(SecureShare\proof($l, $proofValue), null);
+    rejects(fn() => SecureShare\proof($l, base64_encode(random_bytes(32))), 403);
+    rejects(fn() => SecureShare\proof($l, null), 403);
+    for ($i = 0; $i < 8; $i++) {
+        rejects(fn() => SecureShare\proof($l, "x" . $i), 403);
+    }
+    rejects(fn() => SecureShare\proof($l, $proofValue), 429);
+    eq((int) sql("SELECT COUNT(*) FROM events WHERE event='link_locked' AND link_id=?", [$l["id"]])->fetchColumn(), 1);
+    rejects(fn() => create(["kind" => "secret", "token" => token(), "limit" => 1, "expiresIn" => 3600,
+        "crypto" => ["v" => 1, "salt" => base64_encode(random_bytes(16)), "password" => true]], $a), 400);
+});
+test("expiry values are validated and expired links are unavailable", function () use ($a) {
+    foreach ([300, 3600, 86400, 259200, 604800] as $ttl) {
+        $t = token();
+        create(["kind" => "secret", "token" => $t, "limit" => 1, "expiresIn" => $ttl,
+            "crypto" => ["v" => 1, "salt" => base64_encode(random_bytes(16)), "password" => false]], $a);
+        $l = link($t);
+        eq(abs($l["expires"] - (time() + $ttl)) <= 3, true);
+        SecureShare\available($l);
+    }
+    foreach ([0, 1, 12345, 31536000, "3600", null] as $bad) {
+        if ($bad === null) { continue; }
+        rejects(fn() => create(["kind" => "secret", "token" => token(), "limit" => 1, "expiresIn" => $bad,
+            "crypto" => ["v" => 1, "salt" => base64_encode(random_bytes(16)), "password" => false]], $a), 400);
+    }
+    [$t, $l] = newLink();
+    sql("UPDATE links SET expires=? WHERE id=?", [time() - 1, $l["id"]]);
+    rejects(fn() => SecureShare\available(link($t)), 410);
+});
+test("read-only mode, revoke-all, history cap and audit chain", function () use ($a) {
+    SecureShare\adminSettingsPut($a, ["readOnly" => true]);
+    rejects(fn() => create(["kind" => "secret", "token" => token(), "limit" => 1, "expiresIn" => 3600,
+        "crypto" => ["v" => 1, "salt" => base64_encode(random_bytes(16)), "password" => false]], $a), 503);
+    SecureShare\adminSettingsPut($a, ["readOnly" => false]);
+    [$t1, $l1] = newLink();
+    [$t2, $l2] = newLink();
+    eq(SecureShare\adminRevokeAll($a) >= 2, true);
+    eq(link($t1)["status"], "REVOKED");
+    for ($i = 0; $i < 14; $i++) {
+        SecureShare\event("expired", $l1);
+    }
+    eq(count(SecureShare\history($a)), 10);
+    $v = SecureShare\auditVerify();
+    eq($v["ok"], true);
+    eq($v["checked"] > 10, true);
+    $id = sql("SELECT id FROM events WHERE chain<>'' ORDER BY rowid LIMIT 1 OFFSET 5")->fetchColumn();
+    $old = sql("SELECT email FROM events WHERE id=?", [$id])->fetchColumn();
+    sql("UPDATE events SET email='tampered' WHERE id=?", [$id]);
+    eq(SecureShare\auditVerify()["ok"], false);
+    sql("UPDATE events SET email=? WHERE id=?", [$old, $id]);
+    eq(SecureShare\auditVerify()["ok"], true);
+    $n = SecureShare\securityWatch();
+    eq(is_array($n), true);
+});
+
+test("e-mailing a link: strict validation, ownership, FR/EN invitation templates", function () use ($a, $b) {
+    [$t, $l] = newLink();
+    $base = rtrim(getenv("PUBLIC_URL") ?: "", "/");
+    $url = $base . "/s/" . $t . "#k=abc_DEF-123";
+    $ok = ["url" => $url, "to" => ["bob@example.test"], "message" => "Hello", "lang" => "en"];
+    eq(SecureShare\sendLinkMail($a, $ok), 1);
+    $box = sql("SELECT key,value FROM settings WHERE key LIKE 'outbox:%' ORDER BY updated DESC,rowid DESC LIMIT 1")->fetch();
+    eq(str_contains($box["value"], "abc_DEF"), false);
+    eq(str_contains((string) SecureShare\openBox($box["value"]), "abc_DEF-123"), true);
+    SecureShare\sendOutbox();
+    $left = sql("SELECT value FROM settings WHERE key=?", [$box["key"]])->fetchColumn();
+    eq(json_decode((string) SecureShare\openBox($left), true)["tries"], 1);
+    $p = json_decode((string) SecureShare\openBox($left), true);
+    $p["tries"] = 4;
+    $p["next"] = 0;
+    sql("UPDATE settings SET value=? WHERE key=?", [SecureShare\sealBox(json_encode($p)), $box["key"]]);
+    SecureShare\sendOutbox();
+    eq((int) sql("SELECT COUNT(*) FROM settings WHERE key=?", [$box["key"]])->fetchColumn(), 0);
+    eq((int) sql("SELECT COUNT(*) FROM events WHERE event='link_email_failed'")->fetchColumn() >= 1, true);
+    eq(SecureShare\openBox("garbage"), null);
+    rejects(fn() => SecureShare\sendLinkMail($a, ["to" => []] + $ok), 400);
+    rejects(fn() => SecureShare\sendLinkMail($a, ["to" => ["not-an-email"]] + $ok), 400);
+    rejects(fn() => SecureShare\sendLinkMail($a, ["to" => array_fill(0, 6, "a@example.test")] + $ok), 400);
+    rejects(fn() => SecureShare\sendLinkMail($a, ["url" => "https://evil.example/s/" . $t] + $ok), 400);
+    rejects(fn() => SecureShare\sendLinkMail($a, ["url" => $base . "/d/" . $t] + $ok), 400);
+    rejects(fn() => SecureShare\sendLinkMail($a, ["message" => str_repeat("x", 501)] + $ok), 400);
+    rejects(fn() => SecureShare\sendLinkMail($a, ["message" => "<b>x</b>"] + $ok), 400);
+    rejects(fn() => SecureShare\sendLinkMail($b, $ok), 404);
+    [$sEn, $hEn] = SecureShare\linkInvitationMail($l, "alice@example.test", "Hi <team>", "en", "/s/" . $t . "#k=1");
+    [$sFr, $hFr] = SecureShare\linkInvitationMail($l, "alice@example.test", "", "fr", "/s/" . $t . "#k=1");
+    eq(str_contains($sEn, "shared a secure link"), true);
+    eq(str_contains($hEn, "Open the secure link"), true);
+    eq(str_contains($hEn, "Hi &lt;team&gt;"), true);
+    eq(str_contains($sFr, "a partagé un lien sécurisé"), true);
+    eq(str_contains($hFr, "Ouvrir le lien sécurisé"), true);
+    eq(str_contains($hFr, "Open the"), false);
+    eq(str_contains($hFr, "#k=1"), true);
+});
+test("admin can block, unblock and delete users; admins cannot target themselves", function () use ($a, $b) {
+    [$t, $l] = newLink();
+    $bobLink = SecureShare\id();
+    $adminId = "admin-1";
+    $admin = ["id" => $adminId, "email" => "admin@example.test"];
+    create(["kind" => "secret", "token" => token(), "limit" => 1, "expiresIn" => 3600,
+        "crypto" => ["v" => 1, "salt" => base64_encode(random_bytes(16)), "password" => false]], $b);
+    eq(SecureShare\userBlocked("bob"), false);
+    rejects(fn() => SecureShare\adminUserBlock("admin-1", true, $admin), 400);
+    rejects(fn() => SecureShare\adminUserBlock("ghost-user", true, $admin), 404);
+    rejects(fn() => SecureShare\adminUserBlock("bad owner!", true, $admin), 400);
+    eq(SecureShare\adminUserBlock("bob", true, $admin) >= 1, true);
+    eq(SecureShare\userBlocked("bob"), true);
+    $row = array_values(array_filter(SecureShare\adminUsers(), fn($u) => $u["owner"] === "bob"))[0];
+    eq((int) $row["blocked"], 1);
+    eq((int) sql("SELECT COUNT(*) FROM links WHERE owner='bob' AND status IN ('ACTIVE','UPLOADING')")->fetchColumn(), 0);
+    SecureShare\adminUserBlock("bob", false, $admin);
+    eq(SecureShare\userBlocked("bob"), false);
+    create(["kind" => "secret", "token" => token(), "limit" => 1, "expiresIn" => 3600,
+        "crypto" => ["v" => 1, "salt" => base64_encode(random_bytes(16)), "password" => false]], $b);
+    SecureShare\adminUserRevokeAll("bob", $admin);
+    SecureShare\cleanup();
+    eq(SecureShare\adminUserPurge("bob") >= 1, true);
+    eq((int) sql("SELECT COUNT(*) FROM links WHERE owner='bob'")->fetchColumn(), 0);
+    eq(SecureShare\auditVerify()["ok"], true);
+});
+
+test("SVG logos are accepted only when free of active content", function () use ($a) {
+    $svg = fn(string $inner, string $attr = "") => "data:image/svg+xml;base64," . base64_encode('<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"' . $attr . '>' . $inner . '</svg>');
+    SecureShare\logoCheck($svg('<path d="M0 0h10v10z" fill="#0475bb"/><style>.a{fill:#fff}</style>'));
+    SecureShare\logoCheck($svg('<defs><linearGradient id="g"><stop offset="0" stop-color="#000"/></linearGradient></defs><rect width="5" height="5" fill="url(#g)"/>'));
+    foreach ([
+        ['<script>alert(1)</script>', ''],
+        ['<path d="M0 0"/>', ' onload="alert(1)"'],
+        ['<foreignObject><div/></foreignObject>', ''],
+        ['<image href="https://evil.example/x.png"/>', ''],
+        ['<use href="https://evil.example/x.svg#a"/>', ''],
+        ['<rect width="5" height="5" style="fill:url(https://evil.example/x)"/>', ''],
+        ['<style>@import url(https://evil.example/a.css);</style>', ''],
+        ['<a href="javascript:alert(1)"><rect/></a>', ''],
+    ] as [$inner, $attr]) {
+        rejects(fn() => SecureShare\logoCheck($svg($inner, $attr)), 400);
+    }
+    rejects(fn() => SecureShare\logoCheck("data:image/svg+xml;base64," . base64_encode('<!DOCTYPE svg [<!ENTITY x "y">]><svg xmlns="http://www.w3.org/2000/svg">&x;</svg>')), 400);
+    rejects(fn() => SecureShare\logoCheck("data:image/svg+xml;base64," . base64_encode('<html xmlns="http://www.w3.org/1999/xhtml"/>')), 400);
+    SecureShare\adminSettingsPut($a, ["logo" => $svg('<path d="M0 0h10v10z"/>')]);
+    eq(SecureShare\settings(true)["logo"] !== "", true);
+    SecureShare\adminSettingsPut($a, ["logo" => ""]);
+});
+
+test("Spanish and Slovak are supported by links, profiles and e-mail templates", function () use ($a, $b) {
+    eq(SecureShare\normLang("es"), "es");
+    eq(SecureShare\normLang("sk"), "sk");
+    eq(SecureShare\normLang("de"), "fr");
+    SecureShare\profilePut($b, ["lang" => "sk"]);
+    eq(SecureShare\profileGet($b)["lang"], "sk");
+    SecureShare\profilePut($b, ["lang" => "es"]);
+    eq(SecureShare\profileGet($b)["lang"], "es");
+    $t = token();
+    create(["kind" => "secret", "token" => $t, "limit" => 1, "expiresIn" => 3600, "lang" => "sk",
+        "crypto" => ["v" => 1, "salt" => base64_encode(random_bytes(16)), "password" => false]], $a);
+    $l = link($t);
+    eq($l["lang"], "sk");
+    foreach (["deposit_complete", "retrieval_client_ack", "expiry_warning", "link_locked"] as $ev) {
+        foreach (["es", "sk"] as $lg) {
+            [$s, $h] = SecureShare\notificationMail($ev, $lg);
+            eq(str_contains($h, '<html lang="' . $lg . '">'), true);
+            eq(str_contains($h, "Se connecter") || str_contains($h, "Sign in"), false);
+        }
+    }
+    [$s, $h] = SecureShare\notificationMail("deposit_complete", "es");
+    eq(str_contains($s, "Ha recibido archivos"), true);
+    [$s, $h] = SecureShare\notificationMail("deposit_complete", "sk");
+    eq(str_contains($h, "Získať moje súbory"), true);
+    [$s, $h] = SecureShare\linkInvitationMail($l, "alice@example.test", "Hola", "es", "/s/" . $t . "#k=1");
+    eq(str_contains($s, "ha compartido un enlace seguro"), true);
+    eq(str_contains($h, "Abrir el enlace seguro"), true);
+    [$s, $h] = SecureShare\linkInvitationMail($l, "alice@example.test", "", "sk", "/s/" . $t . "#k=1");
+    eq(str_contains($s, "zdieľa zabezpečený odkaz"), true);
+    eq(str_contains($h, "Otvoriť zabezpečený odkaz"), true);
+    $d = $l;
+    $d["kind"] = "deposit";
+    [$s, $h] = SecureShare\linkInvitationMail($d, "alice@example.test", "", "sk", "/d/" . $t);
+    eq(str_contains($h, "Odoslať moje súbory"), true);
+    $o = SecureShare\adminOverview(["id" => "x", "email" => "x@example.test"]);
+    eq(count($o["daily"]), 14);
+});
+
+test("deposit notifications deep-link to the recovery page; received deposits are no longer open to guests", function () use ($a, $b) {
+    $rt = token();
+    $dep = token();
+    $pair = SecureShare\create(["kind" => "deposit", "token" => $dep, "limit" => 1, "expiresIn" => 3600, "recoveryToken" => $rt,
+        "crypto" => ["v" => 1, "salt" => base64_encode(random_bytes(16)), "password" => false,
+            "publicKey" => ["kty" => "RSA", "n" => str_repeat("A", 512), "e" => "AQAB"]]], $a);
+    $row = sql("SELECT value FROM settings WHERE key=?", ["rt:" . $pair["id"]])->fetchColumn();
+    eq(str_contains((string) $row, $rt), false);
+    eq(SecureShare\recoveryPath($pair["id"]), "/r/" . $rt);
+    eq(SecureShare\recoveryPath(str_repeat("0", 32)), null);
+    [$s, $h] = SecureShare\notificationMail("deposit_complete", "fr", "/r/" . $rt);
+    eq(str_contains($h, rawurlencode("/r/" . $rt)), true);
+    eq(substr_count($h, 'class="btn"'), 1);
+    [$s, $h] = SecureShare\notificationMail("deposit_complete", "fr", "/evil/path");
+    eq(str_contains($h, rawurlencode("/app")), true);
+    eq(str_contains($h, "evil"), false);
+});
+
+test("long expiries, copy/reminder queueing, per-user quota and APP_KEY rotation", function () use ($a, $b) {
+    foreach ([1209600, 2592000] as $ttl) {
+        $tok = token();
+        create(["kind" => "secret", "token" => $tok, "limit" => 1, "expiresIn" => $ttl,
+            "crypto" => ["v" => 1, "salt" => base64_encode(random_bytes(16)), "password" => false]], $a);
+        eq(abs(link($tok)["expires"] - (time() + $ttl)) <= 3, true);
+    }
+    [$t, $l] = newLink(["expiresIn" => 2592000]);
+    $base = rtrim(getenv("PUBLIC_URL") ?: "", "/");
+    $before = (int) sql("SELECT COUNT(*) FROM settings WHERE key LIKE 'outbox:%' OR key LIKE 'remind:%'")->fetchColumn();
+    eq(SecureShare\sendLinkMail($a, ["url" => $base . "/s/" . $t . "#k=zz", "to" => ["x@example.test"], "copy" => true, "remind" => true, "lang" => "es"]), 2);
+    eq((int) sql("SELECT COUNT(*) FROM settings WHERE key LIKE 'outbox:%' OR key LIKE 'remind:%'")->fetchColumn(), $before + 2);
+    $r = sql("SELECT key,value FROM settings WHERE key LIKE 'remind:%' ORDER BY updated DESC,rowid DESC LIMIT 1")->fetch();
+    $p = json_decode((string) SecureShare\openBox($r["value"]), true);
+    eq($p["to"], ["x@example.test"]);
+    eq(str_starts_with($p["subject"], "Recordatorio: "), true);
+    SecureShare\sendOutbox();
+    eq((int) sql("SELECT COUNT(*) FROM settings WHERE key=?", [$r["key"]])->fetchColumn(), 1);
+    sql("UPDATE links SET used=1 WHERE id=?", [$l["id"]]);
+    sql("UPDATE settings SET key=? WHERE key=?", ["remind:" . sprintf("%010d", time() - 5) . ":x", $r["key"]]);
+    SecureShare\sendOutbox();
+    eq((int) sql("SELECT COUNT(*) FROM settings WHERE key LIKE 'remind:%'")->fetchColumn(), 0);
+    // per-user quota
+    SecureShare\adminSettingsPut($a, ["userQuotaMB" => 1]);
+    [$t2, $l2] = newLink();
+    rejects(fn() => SecureShare\reserve($l2, ["manifest" => base64_encode(random_bytes(64)), "files" => [["id" => bin2hex(random_bytes(16)), "bytes" => 2 * 1048576, "chunks" => 2]]]), 413);
+    SecureShare\adminSettingsPut($a, ["userQuotaMB" => 0]);
+    $row = array_values(array_filter(SecureShare\adminUsers(), fn($u) => $u["owner"] === "alice"))[0];
+    eq(is_int($row["bytes"]), true);
+    // key rotation
+    $old = SecureShare\secret("APP_KEY");
+    $new = bin2hex(random_bytes(32));
+    $box = SecureShare\sealBox("payload-xyz");
+    sql("INSERT INTO settings(key,value,updated) VALUES('outbox:rot',?,?)", [$box, time()]);
+    $res = SecureShare\rotateKey($old, $new);
+    eq($res["resealed"] >= 1, true);
+    eq($res["unreadable"], 0);
+    $moved = sql("SELECT value FROM settings WHERE key='outbox:rot'")->fetchColumn();
+    eq(SecureShare\openBox($moved, $new), "payload-xyz");
+    eq(SecureShare\openBox($moved, $old), null);
+    eq(SecureShare\auditVerify($new)["ok"], true);
+    eq(SecureShare\auditVerify($old)["ok"], false);
+    rejects(fn() => SecureShare\rotateKey($old, $new), 409);
+    SecureShare\rotateKey($new, $old);
+    eq(SecureShare\auditVerify()["ok"], true);
+    sql("DELETE FROM settings WHERE key='outbox:rot'");
+});
+
+echo "TOTAL $count PASSED\n";

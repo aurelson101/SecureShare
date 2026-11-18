@@ -1,0 +1,159 @@
+name: secureshare
+x-app-env: &app-env
+  APP_ENV: ${APP_ENV:-production}
+  PUBLIC_URL: ${PUBLIC_URL:?Configure PUBLIC_URL}
+  ORGANISATION: ${ORGANISATION:-SecureShare}
+  MAIL_FROM_NAME: ${MAIL_FROM_NAME:-SecureShare}
+  APP_TIMEZONE: ${APP_TIMEZONE:-UTC}
+  DATA_DIR: /data
+  APP_KEY_FILE: /run/secrets/app_key
+  MAX_FILE_BYTES: ${MAX_FILE_BYTES:-104857600}
+  MAX_FILES: ${MAX_FILES:-10}
+  MAX_LINK_BYTES: ${MAX_LINK_BYTES:-524288000}
+  MAX_USES: ${MAX_USES:-100}
+  STORAGE_QUOTA_BYTES: ${STORAGE_QUOTA_BYTES:-10737418240}
+  EVENT_RETENTION_DAYS: ${EVENT_RETENTION_DAYS:-90}
+  BACKUP_RETENTION_HOURS: ${BACKUP_RETENTION_HOURS:-24}
+  ADMIN_GROUP_ID: ${ADMIN_GROUP_ID:-}
+  GRAPH_ENABLED: ${GRAPH_ENABLED:-false}
+  GRAPH_TENANT_ID: ${GRAPH_TENANT_ID:-}
+  GRAPH_CLIENT_ID: ${GRAPH_CLIENT_ID:-}
+  GRAPH_MAIL_SENDER: ${GRAPH_MAIL_SENDER:-}
+  GRAPH_STORAGE_ALERT_RECIPIENT: ${GRAPH_STORAGE_ALERT_RECIPIENT:-}
+  GRAPH_WEEKLY_REPORT_RECIPIENT: ${GRAPH_WEEKLY_REPORT_RECIPIENT:-}
+  GRAPH_CERTIFICATE_FILE: /run/secrets/graph_certificate
+  GRAPH_PRIVATE_KEY_FILE: /run/secrets/graph_private_key
+  TLS_CERT_FILE: /certs/public.pem
+x-hardening: &hardening
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 64
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: "5" }
+services:
+  app:
+    <<: *hardening
+    build: { context: ., dockerfile: docker/php/Dockerfile }
+    image: secureshare-app:1.0.0
+    environment: *app-env
+    secrets: [app_key]
+    volumes: [./storage:/data]
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=64m,uid=10001,gid=10001"]
+    networks: [backend]
+    mem_limit: 512m
+    cpus: 1.00
+    healthcheck:
+      test: [CMD, php, -r, "exit(@fsockopen('127.0.0.1',9000)?0:1);"]
+      interval: 20s
+      timeout: 5s
+      retries: 4
+  nginx:
+    <<: *hardening
+    build: { context: ., dockerfile: docker/nginx/Dockerfile }
+    image: secureshare-nginx:1.0.0
+    ports: [127.0.0.1:8090:8080]
+    depends_on:
+      {
+        app: { condition: service_healthy },
+        oauth2-proxy: { condition: service_started },
+      }
+    volumes: [./logs:/logs]
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=64m,uid=101,gid=101"]
+    networks: [backend, egress]
+    mem_limit: 128m
+    cpus: 0.30
+    healthcheck:
+      test:
+        [
+          CMD-SHELL,
+          "wget -q -O /dev/null http://127.0.0.1:8080/health && wget -q -O /dev/null http://oauth2-proxy:4180/ready",
+        ]
+      interval: 20s
+      timeout: 5s
+      retries: 4
+  oauth2-proxy:
+    <<: *hardening
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.5@sha256:8498b0d0ef0a7b29686414000a08aee467f02d0299c9ed1e006a8f33fc017916
+    user: "65532:65532"
+    command: ["--trusted-proxy-ip=172.16.0.0/12"]
+    environment:
+      OAUTH2_PROXY_PROVIDER: entra-id
+      OAUTH2_PROXY_OIDC_ISSUER_URL: https://login.microsoftonline.com/${ENTRA_TENANT_ID:?Configure tenant}/v2.0
+      OAUTH2_PROXY_CLIENT_ID: ${ENTRA_CLIENT_ID:?Configure client}
+      OAUTH2_PROXY_CLIENT_SECRET_FILE: /run/secrets/entra_secret
+      OAUTH2_PROXY_COOKIE_SECRET_FILE: /run/secrets/oauth_cookie
+      OAUTH2_PROXY_REDIRECT_URL: ${PUBLIC_URL}/oauth2/callback
+      OAUTH2_PROXY_EMAIL_DOMAINS: ${ENTRA_EMAIL_DOMAIN:?Configure email domain}
+      OAUTH2_PROXY_OIDC_EMAIL_CLAIM: preferred_username
+      OAUTH2_PROXY_OIDC_GROUPS_CLAIM: groups
+      OAUTH2_PROXY_WHITELIST_DOMAINS: login.microsoftonline.com
+      OAUTH2_PROXY_SCOPE: openid profile email
+      OAUTH2_PROXY_CODE_CHALLENGE_METHOD: S256
+      OAUTH2_PROXY_COOKIE_NAME: __Host-secureshare
+      OAUTH2_PROXY_COOKIE_SECURE: "true"
+      OAUTH2_PROXY_COOKIE_HTTPONLY: "true"
+      OAUTH2_PROXY_COOKIE_SAMESITE: lax
+      OAUTH2_PROXY_COOKIE_EXPIRE: 8h
+      OAUTH2_PROXY_COOKIE_REFRESH: "0"
+      OAUTH2_PROXY_SESSION_COOKIE_MINIMAL: "true"
+      OAUTH2_PROXY_REVERSE_PROXY: "true"
+      OAUTH2_PROXY_SET_XAUTHREQUEST: "true"
+      OAUTH2_PROXY_SKIP_PROVIDER_BUTTON: "true"
+      OAUTH2_PROXY_HTTP_ADDRESS: 0.0.0.0:4180
+      OAUTH2_PROXY_UPSTREAMS: static://202
+      OAUTH2_PROXY_REQUEST_LOGGING: "false"
+      OAUTH2_PROXY_AUTH_LOGGING: "false"
+      OAUTH2_PROXY_SKIP_CLAIMS_FROM_PROFILE_URL: "true"
+      OAUTH2_PROXY_INSECURE_OIDC_SKIP_NONCE: "false"
+    secrets: [entra_secret, oauth_cookie]
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=16m,uid=65532,gid=65532"]
+    networks: [backend, egress]
+    mem_limit: 128m
+    cpus: 0.30
+  worker:
+    <<: *hardening
+    image: secureshare-app:1.0.0
+    command: [php, scripts/console.php, worker]
+    environment: *app-env
+    secrets: [app_key, graph_certificate, graph_private_key]
+    volumes: [./storage:/data, ./logs:/logs:ro, ./certs:/certs:ro]
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=64m,uid=10001,gid=10001"]
+    networks: [backend, egress]
+    mem_limit: 256m
+    cpus: 0.30
+    depends_on: { app: { condition: service_healthy } }
+    healthcheck:
+      test: [CMD, php, scripts/console.php, health]
+      interval: 40s
+      timeout: 5s
+      retries: 4
+      start_period: 90s
+  certbot:
+    user: "0:101"
+    image: certbot/dns-ovh:v5.8.0@sha256:f54af9ded390f35c81a33f99a8f90a7a86879ca7f0a2163aa5568c51bc1aa594
+    profiles: [tls]
+    volumes:
+      [
+        ./certs:/etc/letsencrypt,
+        ./acme:/var/www/acme,
+        ./scripts/certificate-permissions.sh:/hooks/certificate-permissions.sh:ro,
+      ]
+    secrets: [ovh_credentials]
+    networks: [egress]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging:
+      options: { max-size: 10m, max-file: "5" }
+secrets:
+  app_key: { file: ./secrets/app_key }
+  entra_secret: { file: ./secrets/entra_secret }
+  oauth_cookie: { file: ./secrets/oauth_cookie }
+  graph_certificate: { file: ./secrets/graph_certificate.pem }
+  graph_private_key: { file: ./secrets/graph_private_key.pem }
+  ovh_credentials: { file: ./secrets/ovh.ini }
+networks:
+  backend: { internal: true }
+  egress: {}

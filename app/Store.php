@@ -1,0 +1,974 @@
+<?php
+declare(strict_types=1);
+namespace SecureShare;
+function link(string $token, bool $recovery = false): array
+{
+    $v = sql(
+        "SELECT * FROM links WHERE " .
+            ($recovery ? "recovery_hash" : "token_hash") .
+            "=?",
+        [hashToken($token)],
+    )->fetch();
+    check((bool) $v, 404, "not_found");
+    return $v;
+}
+function available(array $l): void
+{
+    check(
+        in_array($l["status"], ["ACTIVE", "UPLOADING"], true) &&
+            $l["expires"] > time(),
+        410,
+        "unavailable",
+    );
+}
+function owner(array $l, array $a): void
+{
+    check(hash_equals($l["owner"], $a["id"]), 404, "not_found");
+}
+function proof(array $l, mixed $proof): void
+{
+    if ($l["password_hash"]) {
+        check(
+            (int) sql(
+                "SELECT COUNT(*) FROM events WHERE event='wrong_password' AND link_id=? AND at>?",
+                [$l["id"], time() - 900],
+            )->fetchColumn() < 10,
+            429,
+            "quota",
+        );
+        if (
+            !is_string($proof) ||
+            strlen($proof) > 100 ||
+            !password_verify($proof, $l["password_hash"])
+        ) {
+            event("wrong_password", $l);
+            if (
+                (int) sql(
+                    "SELECT COUNT(*) FROM events WHERE event='wrong_password' AND link_id=? AND at>?",
+                    [$l["id"], time() - 900],
+                )->fetchColumn() === 10
+            ) {
+                event("link_locked", $l);
+            }
+            throw new ApiError(403, "wrong_password");
+        }
+    }
+}
+function cryptoParams(mixed $c, bool $deposit): array
+{
+    check(is_array($c) && ($c["v"] ?? null) === 1);
+    $salt = $c["salt"] ?? null;
+    check(
+        is_string($salt) && strlen((string) base64_decode($salt, true)) === 16,
+    );
+    $out = [
+        "v" => 1,
+        "salt" => $salt,
+        "password" => (bool) ($c["password"] ?? false),
+    ];
+    if ($deposit) {
+        $k = $c["publicKey"] ?? null;
+        check(
+            is_array($k) &&
+                ($k["kty"] ?? "") === "RSA" &&
+                ($k["e"] ?? "") === "AQAB" &&
+                !isset($k["d"]) &&
+                is_string($k["n"] ?? null) &&
+                strlen($k["n"]) === 512,
+        );
+        $out["publicKey"] = [
+            "kty" => "RSA",
+            "n" => $k["n"],
+            "e" => "AQAB",
+            "alg" => "RSA-OAEP-256",
+            "ext" => true,
+            "key_ops" => ["encrypt"],
+        ];
+    }
+    return $out;
+}
+function create(array $b, array $a): array
+{
+    check(!settings()["readOnly"], 503, "maintenance");
+    $kind = $b["kind"] ?? "";
+    check(in_array($kind, ["secret", "deposit"], true));
+    $t = (string) ($b["token"] ?? "");
+    hashToken($t);
+    $ttl = $b["expiresIn"] ?? 86400;
+    $uses = $b["limit"] ?? 1;
+    check(
+        is_int($ttl) &&
+            in_array($ttl, [300, 3600, 86400, 259200, 604800, 1209600, 2592000], true) &&
+            is_int($uses) &&
+            $uses >= 1 &&
+            $uses <= config()["maxUses"],
+    );
+    $c = cryptoParams($b["crypto"] ?? null, $kind === "deposit");
+    $v = $b["proof"] ?? null;
+    check(
+        !$c["password"] ||
+            (is_string($v) && preg_match('~^[A-Za-z0-9+/=]{44}$~D', $v)),
+    );
+    $recovery =
+        $kind === "deposit" ? (string) ($b["recoveryToken"] ?? "") : null;
+    if ($kind === "deposit") {
+        hashToken($recovery);
+        check($recovery !== $t);
+    }
+    $title = (string) ($b["title"] ?? "");
+    $instructions = (string) ($b["instructions"] ?? "");
+    check(strlen($title) <= 160 && strlen($instructions) <= 2000);
+    $lang = normLang($b["lang"] ?? "");
+    return tx(function () use (
+        $lang,
+        $kind,
+        $t,
+        $ttl,
+        $uses,
+        $c,
+        $v,
+        $recovery,
+        $title,
+        $instructions,
+        $a,
+    ) {
+        check(
+            (int) sql(
+                "SELECT COUNT(*) FROM links WHERE owner=? AND status IN ('ACTIVE','UPLOADING')",
+                [$a["id"]],
+            )->fetchColumn() < 100,
+            429,
+            "quota",
+        );
+        $id = id();
+        sql(
+            "INSERT INTO links(id,token_hash,recovery_hash,owner,email,kind,status,created,expires,max_uses,title,instructions,password_hash,crypto,lang) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                $id,
+                hashToken($t),
+                $recovery ? hashToken($recovery) : null,
+                $a["id"],
+                $a["email"],
+                $kind,
+                $kind === "secret" ? "UPLOADING" : "ACTIVE",
+                time(),
+                time() + $ttl,
+                $uses,
+                $kind === "deposit" ? $title : "",
+                $kind === "deposit" ? $instructions : "",
+                $c["password"]
+                    ? password_hash($v, PASSWORD_ARGON2ID, [
+                        "memory_cost" => 19456,
+                        "time_cost" => 2,
+                        "threads" => 1,
+                    ])
+                    : null,
+                json_encode($c, JSON_THROW_ON_ERROR),
+                $lang,
+            ],
+        );
+        if ($kind === "deposit") {
+            sql("INSERT INTO settings(key,value,updated) VALUES(?,?,?)", ["rt:" . $id, sealBox($recovery), time()]);
+        }
+        $l = sql("SELECT * FROM links WHERE id=?", [$id])->fetch();
+        event("link_created", $l);
+        return ["id" => $id, "expires" => $l["expires"]];
+    });
+}
+function reserve(array $l, array $b): array
+{
+    check(!settings()["readOnly"], 503, "maintenance");
+    available($l);
+    proof($l, $b["proof"] ?? null);
+    $manifest = (string) ($b["manifest"] ?? "");
+    $plain = base64_decode($manifest, true);
+    check($plain !== false && strlen($plain) >= 29 && strlen($plain) <= 200000);
+    $files = $b["files"] ?? [];
+    check(is_array($files) && count($files) <= config()["maxFiles"]);
+    $total = strlen($plain);
+    $seen = [];
+    foreach ($files as $f) {
+        $oid = $f["id"] ?? "";
+        $bytes = $f["bytes"] ?? null;
+        $chunks = $f["chunks"] ?? null;
+        check(
+            is_string($oid) &&
+                preg_match('/^[a-f0-9]{32}$/D', $oid) &&
+                !isset($seen[$oid]) &&
+                is_int($bytes) &&
+                $bytes >= 16 &&
+                $bytes <= config()["maxFileBytes"] + 16384 &&
+                is_int($chunks) &&
+                $chunks > 0 &&
+                $chunks <= ceil(config()["maxFileBytes"] / 1048576) + 1 &&
+                $bytes >= $chunks * 16,
+        );
+        $seen[$oid] = true;
+        $total += $bytes;
+    }
+    check($total <= config()["maxTotalBytes"] + 200000, 413, "too_large");
+    $wrapped = $b["wrappedKey"] ?? null;
+    if ($l["kind"] === "deposit") {
+        check(
+            is_string($wrapped) &&
+                strlen((string) base64_decode($wrapped, true)) === 384,
+        );
+    }
+    return locked(
+        fn() => tx(function () use ($l, $files, $manifest, $total, $wrapped) {
+            $l = sql("SELECT * FROM links WHERE id=?", [$l["id"]])->fetch();
+            available($l);
+            $active = (int) sql(
+                "SELECT COUNT(*) FROM uploads WHERE link_id=? AND state='UPLOADING' AND expires>?",
+                [$l["id"], time()],
+            )->fetchColumn();
+            check(
+                $l["kind"] === "secret"
+                    ? $l["status"] === "UPLOADING" && $active === 0
+                    : $l["used"] + $active < $l["max_uses"],
+                409,
+                "quota",
+            );
+            capacity($total);
+            $quota = (int) settings()["userQuotaMB"];
+            if ($quota > 0) {
+                $held = (int) sql(
+                    "SELECT COALESCE(SUM(o.expected),0) FROM objects o JOIN uploads u ON u.id=o.upload_id JOIN links k ON k.id=u.link_id WHERE k.owner=? AND u.state<>'DELETED'",
+                    [$l["owner"]],
+                )->fetchColumn();
+                check($held + $total <= $quota * 1048576, 413, "quota");
+            }
+            $uid = id();
+            $t = token();
+            sql(
+                "INSERT INTO uploads(id,token_hash,link_id,state,created,expires,manifest,wrapped_key,expected) VALUES(?,?,?,?,?,?,?,?,?)",
+                [
+                    $uid,
+                    hashToken($t),
+                    $l["id"],
+                    "UPLOADING",
+                    time(),
+                    min(time() + 1800, $l["expires"]),
+                    $manifest,
+                    $wrapped,
+                    $total,
+                ],
+            );
+            foreach ($files as $f) {
+                sql("INSERT INTO objects VALUES(?,?,?,?)", [
+                    $f["id"],
+                    $uid,
+                    $f["bytes"],
+                    $f["chunks"],
+                ]);
+            }
+            return ["id" => $uid, "uploadToken" => $t];
+        }),
+    );
+}
+function upload(string $t): array
+{
+    $u = sql(
+        "SELECT u.*,l.kind,l.owner,l.email,l.status AS link_status,l.expires AS link_expires FROM uploads u JOIN links l ON l.id=u.link_id WHERE u.token_hash=?",
+        [hashToken($t)],
+    )->fetch();
+    check(
+        (bool) $u &&
+            $u["state"] === "UPLOADING" &&
+            $u["expires"] > time() &&
+            $u["link_expires"] > time() &&
+            in_array($u["link_status"], ["ACTIVE", "UPLOADING"], true),
+        410,
+        "unavailable",
+    );
+    return $u;
+}
+function chunk(string $t, string $oid, int $i, string $content): array
+{
+    check(
+        strlen($content) >= 16 && strlen($content) <= 1048592,
+        413,
+        "too_large",
+    );
+    return locked(
+        fn() => tx(function () use ($t, $oid, $i, $content) {
+            $u = upload($t);
+            $o = sql("SELECT * FROM objects WHERE id=? AND upload_id=?", [
+                $oid,
+                $u["id"],
+            ])->fetch();
+            check((bool) $o && $i >= 0 && $i < $o["chunks"], 404, "not_found");
+            $path = objectPath($oid, $i);
+            $digest = hash("sha256", $content);
+            $old = sql("SELECT * FROM chunks WHERE object_id=? AND idx=?", [
+                $oid,
+                $i,
+            ])->fetch();
+            if ($old) {
+                check(hash_equals($old["digest"], $digest), 409, "conflict");
+                return ["stored" => true];
+            }
+            $bytes = (int) sql(
+                "SELECT COALESCE(SUM(bytes),0) FROM chunks WHERE object_id=?",
+                [$oid],
+            )->fetchColumn();
+            check(
+                $bytes + strlen($content) <= $o["expected"],
+                413,
+                "too_large",
+            );
+            capacity(0);
+            if (!is_dir(root() . "/objects")) {
+                mkdir(root() . "/objects", 0700, true);
+            }
+            $temp = root() . "/objects/tmp-" . id();
+            try {
+                check(
+                    file_put_contents($temp, $content, LOCK_EX) ===
+                        strlen($content),
+                    507,
+                    "storage_full",
+                );
+                chmod($temp, 0600);
+                check(rename($temp, $path), 507, "storage_full");
+                sql("INSERT INTO chunks VALUES(?,?,?,?)", [
+                    $oid,
+                    $i,
+                    strlen($content),
+                    $digest,
+                ]);
+            } finally {
+                if (is_file($temp)) {
+                    unlink($temp);
+                }
+            }
+            return ["stored" => true];
+        }),
+    );
+}
+function complete(string $t): array
+{
+    return locked(
+        fn() => tx(function () use ($t) {
+            $u = upload($t);
+            foreach (
+                sql("SELECT * FROM objects WHERE upload_id=?", [
+                    $u["id"],
+                ])->fetchAll()
+                as $o
+            ) {
+                $s = sql(
+                    "SELECT COUNT(*) AS n,COALESCE(SUM(bytes),0) AS bytes FROM chunks WHERE object_id=?",
+                    [$o["id"]],
+                )->fetch();
+                check(
+                    (int) $s["n"] === $o["chunks"] &&
+                        (int) $s["bytes"] === $o["expected"],
+                    409,
+                    "incomplete",
+                );
+            }
+            sql("UPDATE uploads SET state='COMPLETE' WHERE id=?", [$u["id"]]);
+            $l = sql("SELECT * FROM links WHERE id=?", [
+                $u["link_id"],
+            ])->fetch();
+            if ($l["kind"] === "secret") {
+                sql("UPDATE links SET status='ACTIVE' WHERE id=?", [$l["id"]]);
+            } else {
+                sql("UPDATE links SET used=used+1 WHERE id=?", [$l["id"]]);
+            }
+            event(
+                $l["kind"] === "secret"
+                    ? "upload_complete"
+                    : "deposit_complete",
+                $l,
+                (int) $u["expected"],
+            );
+            return ["complete" => true];
+        }),
+    );
+}
+function authorize(array $l, array $b, ?array $a = null): array
+{
+    if ($l["kind"] === "secret") {
+        // Outside the transaction so failed attempts persist for the lockout.
+        available($l);
+        proof($l, $b["proof"] ?? null);
+    }
+    return tx(function () use ($l, $b, $a) {
+        $l = sql("SELECT * FROM links WHERE id=?", [$l["id"]])->fetch();
+        available($l);
+        if ($l["kind"] === "deposit") {
+            check($a !== null, 401, "sign_in");
+            owner($l, $a);
+            $u = sql(
+                "SELECT * FROM uploads WHERE id=? AND link_id=? AND state='COMPLETE'",
+                [(string) ($b["uploadId"] ?? ""), $l["id"]],
+            )->fetch();
+        } else {
+            $u = sql(
+                "SELECT * FROM uploads WHERE link_id=? AND state='COMPLETE'",
+                [$l["id"]],
+            )->fetch();
+        }
+        check((bool) $u, 410, "unavailable");
+        check(
+            $l["kind"] === "secret"
+                ? $l["used"] < $l["max_uses"]
+                : $u["used"] < 1,
+            410,
+            "unavailable",
+        );
+        if ($l["kind"] === "secret") {
+            sql(
+                "UPDATE links SET used=used+1,status=CASE WHEN used+1>=max_uses THEN 'CONSUMED' ELSE status END WHERE id=?",
+                [$l["id"]],
+            );
+            if ($l["used"] + 1 >= $l["max_uses"]) {
+                event("consumed", $l);
+            }
+        }
+        sql("UPDATE uploads SET used=used+1 WHERE id=?", [$u["id"]]);
+        $t = token();
+        sql("INSERT INTO transfers VALUES(?,?,?,?,?,0)", [
+            id(),
+            hashToken($t),
+            $u["id"],
+            time() + 900,
+            "ACTIVE",
+        ]);
+        event("retrieval_authorized", $l);
+        return [
+            "transferToken" => $t,
+            "expires" => time() + 900,
+            "wrappedKey" => $u["wrapped_key"],
+        ];
+    });
+}
+function transfer(string $t): array
+{
+    $s = sql(
+        "SELECT t.*,u.manifest,u.link_id FROM transfers t JOIN uploads u ON u.id=t.upload_id WHERE t.token_hash=?",
+        [hashToken($t)],
+    )->fetch();
+    check(
+        (bool) $s && $s["state"] === "ACTIVE" && $s["expires"] > time(),
+        410,
+        "unavailable",
+    );
+    return $s;
+}
+function revoke(string $id, array $a): void
+{
+    tx(function () use ($id, $a) {
+        $l = sql("SELECT * FROM links WHERE id=?", [$id])->fetch();
+        check((bool) $l, 404, "not_found");
+        owner($l, $a);
+        sql(
+            "UPDATE links SET status='REVOKED' WHERE id=? AND status NOT IN ('DELETED','PENDING_DELETE')",
+            [$id],
+        );
+        event("revoked", $l);
+    });
+}
+function history(array $a): array
+{
+    return sql(
+        "SELECT e.at,e.event,e.kind,e.bytes,substr(e.link_id,1,8) AS ref FROM events e JOIN links l ON l.id=e.link_id WHERE l.owner=? AND e.event IN ('link_created','upload_complete','deposit_complete','retrieval_authorized','retrieval_client_ack','expired','revoked','admin_revoked','consumed','extended','link_locked','link_emailed','link_email_failed') ORDER BY e.at DESC,e.rowid DESC LIMIT 10",
+        [$a["id"]],
+    )->fetchAll();
+}
+function extend(string $id, array $a, array $b): int
+{
+    $ttl = $b["expiresIn"] ?? null;
+    check(is_int($ttl) && in_array($ttl, [86400, 604800], true));
+    return tx(function () use ($id, $a, $ttl) {
+        $l = sql("SELECT * FROM links WHERE id=?", [$id])->fetch();
+        check((bool) $l, 404, "not_found");
+        owner($l, $a);
+        available($l);
+        $new = time() + $ttl;
+        check($new > $l["expires"], 400, "invalid_request");
+        sql("UPDATE links SET expires=? WHERE id=?", [$new, $id]);
+        event("extended", $l);
+        return $new;
+    });
+}
+function adminOverview(array $a): array
+{
+    $count = fn(string $q) => sql($q)->fetchAll(\PDO::FETCH_KEY_PAIR);
+    event("admin_access", ["id" => null, "email" => $a["email"]]);
+    $free = disk_free_space(root());
+    $total = disk_total_space(root());
+    return [
+        "status" => $count(
+            "SELECT status,COUNT(*) FROM links GROUP BY status",
+        ),
+        "kind" => $count("SELECT kind,COUNT(*) FROM links GROUP BY kind"),
+        "events24h" => $count(
+            "SELECT event,COUNT(*) FROM events WHERE at>" .
+                (time() - 86400) .
+                " GROUP BY event",
+        ),
+        "daily" => (function () {
+            $rows = sql(
+                "SELECT strftime('%Y-%m-%d',at,'unixepoch') AS d,COUNT(*) AS n FROM events WHERE event='link_created' AND at>? GROUP BY d",
+                [time() - 14 * 86400],
+            )->fetchAll(\PDO::FETCH_KEY_PAIR);
+            $out = [];
+            for ($i = 13; $i >= 0; $i--) {
+                $d = gmdate("Y-m-d", time() - $i * 86400);
+                $out[] = ["day" => $d, "n" => (int) ($rows[$d] ?? 0)];
+            }
+            return $out;
+        })(),
+        "storage" => [
+            "usedPercent" => $total ? round((1 - $free / $total) * 100, 1) : null,
+            "freeBytes" => (int) $free,
+        ],
+        "health" => [
+            "dbBytes" => (int) @filesize(root() . "/share.sqlite"),
+            "dataBytes" => (int) sql("SELECT COALESCE(SUM(bytes),0) FROM chunks")->fetchColumn(),
+            "failedJobs" => (int) sql("SELECT COUNT(*) FROM jobs WHERE state IN ('RETRY','AMBIGUOUS','FAILED') AND updated>?", [time() - 604800])->fetchColumn(),
+            "workerAge" => ($hb = (int) sql("SELECT updated FROM jobs WHERE name='heartbeat'")->fetchColumn()) ? time() - $hb : null,
+            "readOnly" => (bool) settings()["readOnly"],
+        ],
+    ];
+}
+function adminRevokeAll(array $a): int
+{
+    return tx(function () use ($a) {
+        $n = sql("UPDATE links SET status='REVOKED' WHERE status IN ('ACTIVE','UPLOADING')")->rowCount();
+        event("admin_revoke_all", ["id" => null, "email" => $a["email"]]);
+        return $n;
+    });
+}
+function auditVerify(?string $key = null): array
+{
+    $prev = null;
+    $checked = 0;
+    foreach (
+        db()->query("SELECT id,at,event,link_id,email,kind,bytes,chain FROM events WHERE chain<>'' ORDER BY rowid LIMIT 500000")
+        as $r
+    ) {
+        $row = [$r["id"], $r["at"], $r["event"], $r["link_id"], $r["email"], $r["kind"], $r["bytes"]];
+        if ($prev !== null && !hash_equals(eventChain($prev, $row, $key), $r["chain"])) {
+            return ["ok" => false, "checked" => $checked, "brokenAt" => (int) $r["at"]];
+        }
+        $prev = $r["chain"];
+        $checked++;
+    }
+    return ["ok" => true, "checked" => $checked, "brokenAt" => null];
+}
+function adminLinks(int $page, string $status, string $q): array
+{
+    $where = [];
+    $args = [];
+    if (
+        in_array(
+            $status,
+            [
+                "ACTIVE",
+                "UPLOADING",
+                "EXPIRED",
+                "REVOKED",
+                "CONSUMED",
+                "DELETED",
+            ],
+            true,
+        )
+    ) {
+        $where[] = "status=?";
+        $args[] = $status;
+    }
+    if ($q !== "") {
+        $where[] = "(email LIKE ? ESCAPE '\' OR id LIKE ? ESCAPE '\')";
+        $like = "%" . addcslashes(substr($q, 0, 64), "%_\\") . "%";
+        array_push($args, $like, $like);
+    }
+    $args[] = ($page - 1) * 25;
+    $rows = sql(
+        "SELECT id,email,kind,status,created,expires,max_uses,used FROM links" .
+            ($where ? " WHERE " . implode(" AND ", $where) : "") .
+            " ORDER BY created DESC,id DESC LIMIT 26 OFFSET ?",
+        $args,
+    )->fetchAll();
+    $next = count($rows) > 25;
+    return ["items" => array_slice($rows, 0, 25), "page" => $page, "hasNext" => $next];
+}
+function adminEventRows(string $q, string $event, int $limit, int $offset): array
+{
+    $where = ["event NOT LIKE 'nginx_%'"];
+    $args = [];
+    if (preg_match('~^[a-z_]{1,40}$~D', $event) === 1) {
+        $where[] = "event=?";
+        $args[] = $event;
+    }
+    if ($q !== "") {
+        $where[] = "(email LIKE ? ESCAPE '\\' OR link_id LIKE ? ESCAPE '\\')";
+        $like = "%" . addcslashes(substr($q, 0, 64), "%_\\") . "%";
+        array_push($args, $like, $like);
+    }
+    array_push($args, $limit, $offset);
+    return sql(
+        "SELECT at,event,substr(link_id,1,8) AS ref,email,kind,bytes FROM events WHERE " .
+            implode(" AND ", $where) .
+            " ORDER BY at DESC,id DESC LIMIT ? OFFSET ?",
+        $args,
+    )->fetchAll();
+}
+function adminEvents(int $page, string $q = "", string $event = ""): array
+{
+    $rows = adminEventRows($q, $event, 51, ($page - 1) * 50);
+    return ["items" => array_slice($rows, 0, 50), "page" => $page, "hasNext" => count($rows) > 50];
+}
+function csvCell(mixed $v): string
+{
+    $s = (string) $v;
+    if ($s !== "" && strpos("=+-@\t\r", $s[0]) !== false) {
+        $s = "'" . $s;
+    }
+    return '"' . str_replace('"', '""', $s) . '"';
+}
+function adminEventsCsv(string $q, string $event): string
+{
+    $out = "at,event,reference,email,kind,bytes\r\n";
+    foreach (adminEventRows($q, $event, 5000, 0) as $r) {
+        $out .= implode(",", [
+            csvCell(gmdate("c", (int) $r["at"])),
+            csvCell($r["event"]),
+            csvCell($r["ref"]),
+            csvCell($r["email"]),
+            csvCell($r["kind"]),
+            csvCell($r["bytes"]),
+        ]) . "\r\n";
+    }
+    return $out;
+}
+function recoveryPath(string $linkId): ?string
+{
+    $box = sql("SELECT value FROM settings WHERE key=?", ["rt:" . $linkId])->fetchColumn();
+    $token = $box ? openBox((string) $box) : null;
+    return $token !== null && preg_match('~^[A-Za-z0-9_-]{43}$~D', $token) ? "/r/" . $token : null;
+}
+function rotateKey(string $old, string $new): array
+{
+    check(strlen($old) >= 32 && strlen($new) >= 32 && !hash_equals($old, $new));
+    $chain = auditVerify($old);
+    check($chain["ok"], 409, "conflict");
+    return tx(function () use ($old, $new) {
+        $sealed = 0;
+        $lost = 0;
+        foreach (sql("SELECT key,value FROM settings WHERE key LIKE 'outbox:%' OR key LIKE 'remind:%' OR key LIKE 'rt:%'")->fetchAll() as $r) {
+            $plain = openBox($r["value"], $old);
+            if ($plain === null) {
+                $lost++;
+                continue;
+            }
+            sql("UPDATE settings SET value=? WHERE key=?", [sealBox($plain, $new), $r["key"]]);
+            $sealed++;
+        }
+        $prev = "";
+        $events = 0;
+        foreach (sql("SELECT id,at,event,link_id,email,kind,bytes FROM events WHERE event NOT LIKE 'nginx_%' ORDER BY rowid")->fetchAll() as $e) {
+            $prev = eventChain($prev, array_values($e), $new);
+            sql("UPDATE events SET chain=? WHERE id=?", [$prev, $e["id"]]);
+            $events++;
+        }
+        return ["resealed" => $sealed, "unreadable" => $lost, "rechained" => $events];
+    });
+}
+function userBlocked(string $owner): bool
+{
+    return (bool) sql("SELECT blocked FROM user_flags WHERE owner=?", [$owner])->fetchColumn();
+}
+function adminUsers(string $q = ""): array
+{
+    $like = "%" . addcslashes(substr($q, 0, 64), "%_\\") . "%";
+    $rows = sql(
+        "SELECT owner,MAX(email) AS email,COUNT(*) AS total,SUM(status IN ('ACTIVE','UPLOADING') AND expires>?) AS active,SUM(used) AS used,MAX(created) AS last FROM links WHERE email<>'' AND email LIKE ? ESCAPE '\\' GROUP BY owner ORDER BY last DESC LIMIT 100",
+        [time(), $like],
+    )->fetchAll();
+    $flags = sql("SELECT owner,email,blocked FROM user_flags WHERE email LIKE ? ESCAPE '\\'", [$like])->fetchAll(\PDO::FETCH_UNIQUE);
+    $seen = [];
+    $volume = sql(
+        "SELECT k.owner,COALESCE(SUM(o.expected),0) FROM objects o JOIN uploads u ON u.id=o.upload_id JOIN links k ON k.id=u.link_id WHERE u.state<>'DELETED' GROUP BY k.owner",
+    )->fetchAll(\PDO::FETCH_KEY_PAIR);
+    foreach ($rows as &$r) {
+        $r["bytes"] = (int) ($volume[$r["owner"]] ?? 0);
+        $r["blocked"] = (int) ($flags[$r["owner"]]["blocked"] ?? 0);
+        $seen[$r["owner"]] = true;
+    }
+    unset($r);
+    foreach ($flags as $owner => $f) {
+        if (!isset($seen[$owner]) && $f["blocked"]) {
+            $rows[] = ["owner" => $owner, "email" => $f["email"], "total" => 0, "active" => 0, "used" => 0, "last" => null, "blocked" => 1];
+        }
+    }
+    return $rows;
+}
+function userTarget(string $owner, array $a): array
+{
+    check(preg_match('~^[\w@.:|+=-]{1,200}$~D', $owner) === 1);
+    check(!hash_equals($owner, $a["id"]), 400, "invalid_request");
+    $email = (string) sql("SELECT MAX(email) FROM links WHERE owner=?", [$owner])->fetchColumn();
+    $known = $email !== "" || (bool) sql("SELECT 1 FROM user_flags WHERE owner=?", [$owner])->fetchColumn();
+    check($known, 404, "not_found");
+    return [$email ?: (string) sql("SELECT email FROM user_flags WHERE owner=?", [$owner])->fetchColumn()];
+}
+function adminUserBlock(string $owner, bool $blocked, array $a): int
+{
+    [$email] = userTarget($owner, $a);
+    return tx(function () use ($owner, $blocked, $a, $email) {
+        sql(
+            "INSERT INTO user_flags(owner,email,blocked,updated) VALUES(?,?,?,?) ON CONFLICT(owner) DO UPDATE SET blocked=excluded.blocked,email=excluded.email,updated=excluded.updated",
+            [$owner, $email, (int) $blocked, time()],
+        );
+        $n = $blocked
+            ? sql("UPDATE links SET status='REVOKED' WHERE owner=? AND status IN ('ACTIVE','UPLOADING')", [$owner])->rowCount()
+            : 0;
+        event($blocked ? "admin_user_blocked" : "admin_user_unblocked", ["id" => null, "email" => $email]);
+        return $n;
+    });
+}
+function adminUserRevokeAll(string $owner, array $a): void
+{
+    [$email] = userTarget($owner, $a);
+    tx(function () use ($owner, $email) {
+        sql("UPDATE links SET status='REVOKED' WHERE owner=? AND status IN ('ACTIVE','UPLOADING')", [$owner]);
+        sql("DELETE FROM settings WHERE key=?", ["profile:" . $owner]);
+        event("admin_user_deleted", ["id" => null, "email" => $email]);
+    });
+}
+function adminUserPurge(string $owner): int
+{
+    return tx(function () use ($owner) {
+        $ids = sql(
+            "SELECT id FROM links WHERE owner=? AND status='DELETED' AND NOT EXISTS(SELECT 1 FROM uploads u WHERE u.link_id=links.id AND u.state<>'DELETED')",
+            [$owner],
+        )->fetchAll(\PDO::FETCH_COLUMN);
+        foreach ($ids as $id) {
+            sql("DELETE FROM transfers WHERE upload_id IN (SELECT id FROM uploads WHERE link_id=?)", [$id]);
+            sql("DELETE FROM uploads WHERE link_id=?", [$id]);
+            sql("DELETE FROM links WHERE id=?", [$id]);
+        }
+        return count($ids);
+    });
+}
+function sendLinkMail(array $a, array $b): int
+{
+    check(!settings()["readOnly"], 503, "maintenance");
+    $to = $b["to"] ?? null;
+    check(is_array($to) && count($to) >= 1 && count($to) <= 5);
+    $to = array_values(array_unique(array_map(fn($x) => is_string($x) ? strtolower(trim($x)) : "", $to)));
+    foreach ($to as $x) {
+        check(strlen($x) <= 254 && filter_var($x, FILTER_VALIDATE_EMAIL) !== false);
+    }
+    $remind = ($b["remind"] ?? false) === true;
+    if (($b["copy"] ?? false) === true) {
+        $to[] = strtolower($a["email"]);
+        $to = array_values(array_unique($to));
+    }
+    $message = (string) ($b["message"] ?? "");
+    check(mb_strlen($message) <= 500 && !preg_match('/[\x00-\x08\x0b-\x1f<>]/u', $message));
+    $lang = normLang($b["lang"] ?? "");
+    $base = rtrim(env("PUBLIC_URL"), "/");
+    $url = (string) ($b["url"] ?? "");
+    check(
+        preg_match("~^" . preg_quote($base, "~") . '/(s|d)/([A-Za-z0-9_-]{43})(#[A-Za-z0-9_=&.-]{0,700})?$~D', $url, $m) === 1,
+    );
+    $l = sql("SELECT * FROM links WHERE token_hash=?", [hashToken($m[2])])->fetch();
+    check((bool) $l, 404, "not_found");
+    owner($l, $a);
+    available($l);
+    check($l["kind"] === ($m[1] === "s" ? "secret" : "deposit"));
+    check(
+        (int) sql("SELECT COUNT(*) FROM events WHERE event='link_emailed' AND email=? AND at>?", [$a["email"], time() - 3600])->fetchColumn() < 20,
+        429,
+        "quota",
+    );
+    require_once __DIR__ . "/Jobs.php";
+    [$subject, $html] = linkInvitationMail($l, $a["email"], trim($message), $lang, substr($url, strlen($base)));
+    sql(
+        "INSERT INTO settings(key,value,updated) VALUES(?,?,?)",
+        [
+            "outbox:" . id(),
+            sealBox(json_encode(["to" => $to, "subject" => $subject, "html" => $html, "reply" => $a["email"], "from" => $a["email"] . " · " . settings()["mailFromName"], "done" => [], "tries" => 0, "next" => 0, "link" => $l["id"]], JSON_THROW_ON_ERROR)),
+            time(),
+        ],
+    );
+    if ($remind) {
+        $people = array_values(array_diff($to, [strtolower($a["email"])]));
+        $prefix = ["fr" => "Rappel : ", "en" => "Reminder: ", "es" => "Recordatorio: ", "sk" => "Pripomienka: "][$lang];
+        $due = time() + 86400;
+        if ($people && $l["expires"] > $due + 3600) {
+            sql(
+                "INSERT INTO settings(key,value,updated) VALUES(?,?,?)",
+                [
+                    "remind:" . sprintf("%010d", $due) . ":" . id(),
+                    sealBox(json_encode(["to" => $people, "subject" => $prefix . $subject, "html" => $html, "reply" => $a["email"], "from" => $a["email"] . " · " . settings()["mailFromName"], "done" => [], "tries" => 0, "next" => 0, "link" => $l["id"], "unused" => true], JSON_THROW_ON_ERROR)),
+                    time(),
+                ],
+            );
+        }
+    }
+    event("link_emailed", $l);
+    return count($to);
+}
+function linkTimeline(string $id, ?array $a): array
+{
+    $l = sql("SELECT * FROM links WHERE id=?", [$id])->fetch();
+    check((bool) $l, 404, "not_found");
+    if ($a !== null) {
+        owner($l, $a);
+    }
+    return sql(
+        "SELECT at,event,bytes FROM events WHERE link_id=? ORDER BY at DESC,id DESC LIMIT 50",
+        [$id],
+    )->fetchAll();
+}
+function adminRevoke(string $id, array $a): void
+{
+    tx(function () use ($id, $a) {
+        $l = sql("SELECT * FROM links WHERE id=?", [$id])->fetch();
+        check((bool) $l, 404, "not_found");
+        sql(
+            "UPDATE links SET status='REVOKED' WHERE id=? AND status IN ('ACTIVE','UPLOADING')",
+            [$id],
+        );
+        event("admin_revoked", $l);
+    });
+}
+function svgCheck(string $raw): void
+{
+    check(strlen($raw) > 16 && !preg_match('/<!(DOCTYPE|ENTITY)/i', $raw));
+    $prev = libxml_use_internal_errors(true);
+    $doc = new \DOMDocument();
+    $ok = $doc->loadXML($raw, LIBXML_NONET);
+    libxml_clear_errors();
+    libxml_use_internal_errors($prev);
+    check(
+        $ok &&
+            $doc->documentElement?->localName === "svg" &&
+            $doc->documentElement->namespaceURI === "http://www.w3.org/2000/svg",
+    );
+    $allowed = array_flip(["svg", "g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "text", "tspan", "defs", "lineargradient", "radialgradient", "stop", "clippath", "mask", "title", "desc", "style", "symbol", "use"]);
+    $badCss = '/(@import|expression|javascript:|url\(\s*[\'"]?(?!#))/i';
+    foreach ($doc->getElementsByTagName("*") as $n) {
+        check(isset($allowed[strtolower($n->localName)]));
+        if (strtolower($n->localName) === "style") {
+            check(!preg_match($badCss, $n->textContent));
+        }
+        foreach ($n->attributes as $at) {
+            $name = strtolower($at->localName);
+            check(!str_starts_with($name, "on"));
+            if ($name === "href") {
+                check(str_starts_with($at->value, "#"));
+            } elseif (in_array($name, ["style", "fill", "stroke", "filter", "clip-path", "mask"], true)) {
+                check(!preg_match($badCss, $at->value));
+            }
+        }
+    }
+}
+function logoCheck(string $dataUrl): void
+{
+    check(
+        strlen($dataUrl) <= 200000 &&
+            preg_match(
+                '~^data:image/(png|jpeg|webp|svg\+xml);base64,([A-Za-z0-9+/]+={0,2})$~D',
+                $dataUrl,
+                $m,
+            ) === 1,
+    );
+    $raw = base64_decode($m[2], true);
+    check($raw !== false && strlen($raw) > 16);
+    $ok = match ($m[1]) {
+        "png" => str_starts_with($raw, "\x89PNG\r\n\x1a\n"),
+        "svg+xml" => (function () use ($raw) {
+            svgCheck($raw);
+            return true;
+        })(),
+        "jpeg" => str_starts_with($raw, "\xFF\xD8\xFF"),
+        default => substr($raw, 0, 4) === "RIFF" && substr($raw, 8, 4) === "WEBP",
+    };
+    check($ok);
+}
+function adminSettingsGet(): array
+{
+    $s = settings(true);
+    $s["logo"] = $s["logo"] !== "";
+    return [
+        "values" => $s,
+        "defaults" => array_diff_key(settingDefaults(), ["logo" => 1]),
+        "bounds" => settingBounds(),
+    ];
+}
+function adminSettingsPut(array $a, array $b): void
+{
+    $clean = [];
+    foreach (settingBounds() as $key => [$min, $max]) {
+        if (array_key_exists($key, $b)) {
+            check(is_int($b[$key]) && $b[$key] >= $min && $b[$key] <= $max);
+            $clean[$key] = $b[$key];
+        }
+    }
+    foreach (["zip", "folders", "readOnly"] as $key) {
+        if (array_key_exists($key, $b)) {
+            check(is_bool($b[$key]));
+            $clean[$key] = $b[$key];
+        }
+    }
+    foreach (["appName" => [1, 40], "organisation" => [0, 60], "mailFromName" => [1, 60]] as $key => [$min, $max]) {
+        if (array_key_exists($key, $b)) {
+            $v = $b[$key];
+            check(
+                is_string($v) &&
+                    mb_strlen($v) >= $min &&
+                    mb_strlen($v) <= $max &&
+                    !preg_match('/[\x00-\x1f<>]/u', $v),
+            );
+            $clean[$key] = trim($v);
+        }
+    }
+    if (array_key_exists("accent", $b)) {
+        check(
+            is_string($b["accent"]) &&
+                preg_match('/^#[0-9a-fA-F]{6}$/D', $b["accent"]) === 1,
+        );
+        $clean["accent"] = strtolower($b["accent"]);
+    }
+    if (array_key_exists("logo", $b)) {
+        check(is_string($b["logo"]));
+        if ($b["logo"] !== "") {
+            logoCheck($b["logo"]);
+        }
+        $clean["logo"] = $b["logo"];
+    }
+    tx(function () use ($a, $clean) {
+        $raw = sql("SELECT value FROM settings WHERE key='app'")->fetchColumn();
+        $stored = $raw ? json_decode((string) $raw, true) : [];
+        $merged = array_replace(is_array($stored) ? $stored : [], $clean);
+        sql(
+            "INSERT INTO settings(key,value,updated) VALUES('app',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated=excluded.updated",
+            [json_encode($merged, JSON_THROW_ON_ERROR), time()],
+        );
+        event("admin_settings", ["id" => null, "email" => $a["email"]]);
+    });
+    settings(true);
+}
+function profileGet(array $a): array
+{
+    $raw = sql("SELECT value FROM settings WHERE key=?", [
+        "profile:" . $a["id"],
+    ])->fetchColumn();
+    $p = $raw ? json_decode((string) $raw, true) : [];
+    return ["lang" => in_array($p["lang"] ?? "", LANGS, true) ? $p["lang"] : null];
+}
+function profilePut(array $a, array $b): void
+{
+    check(in_array($b["lang"] ?? "", LANGS, true));
+    sql(
+        "INSERT INTO settings(key,value,updated) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated=excluded.updated",
+        ["profile:" . $a["id"], json_encode(["lang" => $b["lang"]]), time()],
+    );
+}

@@ -1,0 +1,6 @@
+[Unit]
+Description=Check SecureShare worker and send a deduplicated operational alert
+After=docker.service network-online.target
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /opt/secureshare/scripts/check-worker.sh

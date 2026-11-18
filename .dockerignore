@@ -1,0 +1,9 @@
+secrets
+.env
+storage
+logs
+certs
+acme
+.git
+backups
+node_modules
