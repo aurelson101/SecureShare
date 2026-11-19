@@ -462,7 +462,7 @@ function authorize(array $l, array $b, ?array $a = null): array
             "ACTIVE",
             $who,
         ]);
-        event("retrieval_authorized", $l);
+        event("retrieval_authorized", $l + ["recipient" => $who]);
         return [
             "transferToken" => $t,
             "expires" => time() + 900,
@@ -499,7 +499,7 @@ function revoke(string $id, array $a): void
 function history(array $a): array
 {
     return sql(
-        "SELECT e.at,e.event,e.kind,e.bytes,substr(e.link_id,1,8) AS ref FROM events e JOIN links l ON l.id=e.link_id WHERE l.owner=? AND e.event IN ('link_created','upload_complete','deposit_complete','retrieval_authorized','retrieval_client_ack','expired','revoked','admin_revoked','consumed','extended','link_locked','link_emailed','link_email_failed') ORDER BY e.at DESC,e.rowid DESC LIMIT 10",
+        "SELECT e.at,e.event,e.kind,e.bytes,substr(e.link_id,1,8) AS ref FROM events e JOIN links l ON l.id=e.link_id WHERE l.owner=? AND e.event IN ('link_created','upload_complete','deposit_complete','retrieval_authorized','retrieval_client_ack','expired','revoked','admin_revoked','consumed','extended','uses_added','link_locked','link_emailed','link_email_failed') ORDER BY e.at DESC,e.rowid DESC LIMIT 10",
         [$a["id"]],
     )->fetchAll();
 }
@@ -518,6 +518,62 @@ function extend(string $id, array $a, array $b): int
         event("extended", $l);
         return $new;
     });
+}
+// More openings on a live link (e.g. a recipient was added afterwards), within the global maximum.
+function addUses(string $id, array $a, array $b): int
+{
+    $n = $b["add"] ?? null;
+    check(is_int($n) && $n >= 1 && $n <= 25);
+    return tx(function () use ($id, $a, $n) {
+        $l = sql("SELECT * FROM links WHERE id=?", [$id])->fetch();
+        check((bool) $l, 404, "not_found");
+        owner($l, $a);
+        available($l);
+        $max = min((int) settings()["maxUses"], (int) $l["max_uses"] + $n);
+        check($max > (int) $l["max_uses"], 400, "invalid_request");
+        sql("UPDATE links SET max_uses=? WHERE id=?", [$max, $id]);
+        event("uses_added", $l);
+        return $max;
+    });
+}
+// Saved deposit-request templates (title and instructions), 20 per user.
+function templates(array $a): array
+{
+    return sql("SELECT id,name,title,instructions FROM templates WHERE owner=? ORDER BY name LIMIT 20", [$a["id"]])->fetchAll();
+}
+function saveTemplate(array $a, array $b): array
+{
+    $v = fn(string $k) => is_string($b[$k] ?? "") ? trim((string) ($b[$k] ?? "")) : null;
+    [$name, $title, $text] = [$v("name"), $v("title"), $v("instructions")];
+    check($name !== null && $title !== null && $text !== null && $name !== "" && mb_strlen($name) <= 60 && mb_strlen($title) <= 160 && mb_strlen($text) <= 2000);
+    return tx(function () use ($a, $name, $title, $text) {
+        $old = sql("SELECT id FROM templates WHERE owner=? AND name=?", [$a["id"], $name])->fetchColumn();
+        if ($old) {
+            sql("UPDATE templates SET title=?,instructions=?,updated=? WHERE id=?", [$title, $text, time(), $old]);
+            return ["id" => $old];
+        }
+        check((int) sql("SELECT COUNT(*) FROM templates WHERE owner=?", [$a["id"]])->fetchColumn() < 20, 400, "invalid_request");
+        $id = id();
+        sql("INSERT INTO templates(id,owner,name,title,instructions,updated) VALUES(?,?,?,?,?,?)", [$id, $a["id"], $name, $title, $text, time()]);
+        return ["id" => $id];
+    });
+}
+function deleteTemplate(string $id, array $a): void
+{
+    check(sql("DELETE FROM templates WHERE id=? AND owner=?", [$id, $a["id"]])->rowCount() === 1, 404, "not_found");
+}
+// Chunks already stored for an upload in progress: lets an interrupted upload continue where it stopped.
+function uploadStatus(string $t): array
+{
+    $u = upload($t);
+    $files = [];
+    foreach (
+        sql("SELECT c.object_id,c.idx FROM chunks c JOIN objects o ON o.id=c.object_id WHERE o.upload_id=? ORDER BY c.object_id,c.idx", [$u["id"]])->fetchAll()
+        as $r
+    ) {
+        $files[$r["object_id"]][] = (int) $r["idx"];
+    }
+    return ["files" => (object) $files];
 }
 function adminOverview(array $a): array
 {
@@ -864,7 +920,7 @@ function linkTimeline(string $id, ?array $a): array
         owner($l, $a);
     }
     return sql(
-        "SELECT at,event,bytes FROM events WHERE link_id=? ORDER BY at DESC,id DESC LIMIT 50",
+        "SELECT at,event,bytes," . ($a !== null ? "recipient" : "'' AS recipient") . " FROM events WHERE link_id=? ORDER BY at DESC,id DESC LIMIT 50",
         [$id],
     )->fetchAll();
 }

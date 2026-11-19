@@ -6,7 +6,8 @@ let locale =
   ["fr", "es", "sk"].find((l) => (navigator.language || "").toLowerCase().startsWith(l)) ||
   "en";
 if (!messages[locale]) locale = "en";
-const OUTLOOK = new URLSearchParams(location.search).get("outlook") === "1";
+const QUERY = new URLSearchParams(location.search),
+  OUTLOOK = QUERY.get("outlook") === "1";
 let officeReady = null;
 const loadOffice = () =>
   (officeReady ??= new Promise((resolve) => {
@@ -14,8 +15,10 @@ const loadOffice = () =>
     s.src = "https://appsforoffice.microsoft.com/lib/1/hosted/office.js";
     s.onload = () => window.Office.onReady(() => resolve(true));
     s.onerror = () => resolve(false);
+    setTimeout(() => resolve(false), 8000);
     document.head.append(s);
   }));
+if (OUTLOOK) loadOffice();
 let settings,
   identity = null,
   csrf = "",
@@ -348,7 +351,7 @@ function signin(recovery = false) {
     el(
       "a",
       {
-        href: OUTLOOK ? "/oauth2/start?rd=" + encodeURIComponent("/app?outlook=1") : "/signin",
+        href: OUTLOOK ? "/oauth2/start?rd=" + encodeURIComponent("/app" + location.search) : "/signin",
         class: "button primary",
         target: recovery ? "_blank" : "_self",
         rel: "noopener noreferrer",
@@ -361,6 +364,7 @@ function signin(recovery = false) {
 }
 async function home() {
   if (!(await auth())) return signin();
+  if (OUTLOOK && ["s", "d"].includes(QUERY.get("mode"))) return editor(QUERY.get("mode") === "d");
   app.replaceChildren(
     el(
       "section",
@@ -377,6 +381,8 @@ async function home() {
     ),
     el("p", { class: "trust" }, t("security")),
   );
+  const pending = OUTLOOK ? null : pendingResume();
+  if (pending) app.querySelector(".hero").after(pending);
   await myLinks();
 }
 function actionCard(title, help, icon, deposit) {
@@ -438,10 +444,11 @@ async function showTimeline(path, host) {
         el("div", { class: "section-title" }, el("h3", {}, t("timeline")), close),
         r.items.length
           ? dataTable(
-              [t("created"), t("event"), t("size")],
+              [t("created"), t("event"), ...(r.items.some((e) => e.recipient) ? [t("recipient")] : []), t("size")],
               r.items.map((e) => [
                 when(e.at),
                 evLabel(e.event),
+                ...(r.items.some((x) => x.recipient) ? [e.recipient || ""] : []),
                 e.bytes ? (e.bytes / 1048576).toFixed(1) + " MB" : "",
               ]),
             )
@@ -538,6 +545,9 @@ async function myLinks() {
           );
         if (live && !received)
           actions.append(
+            button("addUse", () =>
+              act("/api/employee/links/" + row.id + "/uses", { add: 1 }, "usesAddedOk"),
+            ),
             button("extend24", () => extend(row, 86400)),
             button("extend7", () => extend(row, 604800)),
           );
@@ -1475,32 +1485,37 @@ function depositPage(meta, token) {
       cancelBtn,
       status,
     );
-  let ctl = null;
+  let ctl = null,
+    rs = {};
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (submit.disabled) return;
     form.querySelectorAll(".error").forEach((n) => n.remove());
     submit.disabled = true;
     try {
-      if (!text.input.value.trim() && !files.get().length)
-        throw new Error("noContent");
-      status.textContent = t("extEncrypting");
-      const proof = meta.crypto.password
-          ? await C.accessProof(password.value, C.unb64(meta.crypto.salt))
-          : undefined,
-        wrapped = await C.wrapDeposit(meta.crypto.publicKey);
+      if (!rs.args) {
+        if (!text.input.value.trim() && !files.get().length)
+          throw new Error("noContent");
+        status.textContent = t("extEncrypting");
+        const proof = meta.crypto.password
+            ? await C.accessProof(password.value, C.unb64(meta.crypto.salt))
+            : undefined,
+          wrapped = await C.wrapDeposit(meta.crypto.publicKey);
+        rs.args = [wrapped.key, await files.pack(), text.input.value, proof, wrapped.wrappedKey];
+      }
       progress.hidden = false;
       cancelBtn.hidden = false;
       ctl = new AbortController();
       const id = await pushPayload(
         "/api/public/links/" + token + "/uploads",
-        wrapped.key,
-        await files.pack(),
-        text.input.value,
-        proof,
-        wrapped.wrappedKey,
+        rs.args[0],
+        rs.args[1],
+        rs.args[2],
+        rs.args[3],
+        rs.args[4],
         progressUi(progress, status),
         ctl.signal,
+        rs,
       );
       form.replaceChildren(
         el(
@@ -1519,6 +1534,13 @@ function depositPage(meta, token) {
       );
     } catch (error) {
       cancelBtn.hidden = true;
+      if (canResume(rs, error, ctl?.signal)) {
+        submit.disabled = false;
+        progress.hidden = true;
+        status.textContent = t("uploadInterrupted");
+        return;
+      }
+      rs = {};
       if (ctl?.signal.aborted) {
         submit.disabled = false;
         status.textContent = t("cancelled");
@@ -1854,6 +1876,17 @@ async function retrieve(token, key, form) {
   form.append(previews, files, el("small", {}, t("savedWarning")));
   await request("/api/public/transfers/" + token + "/finish", {});
 }
+const UPLOAD_FATAL = [
+  "too_large",
+  "unavailable",
+  "not_found",
+  "quota",
+  "storage_full",
+  "conflict",
+];
+// An interrupted upload can be resumed: `resume` keeps the reservation and the chunks already stored.
+const canResume = (resume, error, signal) =>
+  !!resume?.u && !signal?.aborted && !UPLOAD_FATAL.includes(error?.message);
 async function pushPayload(
   url,
   key,
@@ -1863,39 +1896,40 @@ async function pushPayload(
   wrappedKey,
   onProgress,
   signal,
+  resume = {},
 ) {
-  const metas = files.map(C.fileMeta),
-    manifest = await C.encryptManifest(key, { v: 1, text, files: metas });
-  const u = await request(
-    url,
-    {
-      manifest,
-      proof,
-      wrappedKey,
-      files: metas.map((m) => ({
-        id: m.id,
-        bytes: m.size + 16 * m.chunks,
-        chunks: m.chunks,
-      })),
-    },
-    "POST",
-    signal,
-  );
+  if (!resume.u) {
+    const metas = files.map(C.fileMeta),
+      manifest = await C.encryptManifest(key, { v: 1, text, files: metas });
+    const reserved = await request(
+      url,
+      {
+        manifest,
+        proof,
+        wrappedKey,
+        files: metas.map((m) => ({
+          id: m.id,
+          bytes: m.size + 16 * m.chunks,
+          chunks: m.chunks,
+        })),
+      },
+      "POST",
+      signal,
+    );
+    Object.assign(resume, { u: reserved, metas, done: new Set() });
+    resume.save?.();
+  }
+  const { u, metas } = resume;
   const tasks = [];
   metas.forEach((meta, f) => {
-    for (let i = 0; i < meta.chunks; i++) tasks.push([f, meta, i]);
+    for (let i = 0; i < meta.chunks; i++)
+      if (!resume.done.has(f + ":" + i)) tasks.push([f, meta, i]);
   });
+  const all = metas.reduce((n, m) => n + m.chunks, 0);
   let next = 0,
-    done = 0,
+    done = resume.done.size,
     failed = false;
-  const fatal = [
-    "too_large",
-    "unavailable",
-    "not_found",
-    "quota",
-    "storage_full",
-    "conflict",
-  ];
+  const fatal = UPLOAD_FATAL;
   const upload = async ([f, meta, i]) => {
     const plain = await files[f]
         .slice(i * C.CHUNK, Math.min(files[f].size, (i + 1) * C.CHUNK))
@@ -1909,6 +1943,7 @@ async function pushPayload(
           "PUT",
           signal,
         );
+        resume.done.add(f + ":" + i);
         break;
       } catch (e) {
         if (signal?.aborted || attempt >= 9 || fatal.includes(e.message)) throw e;
@@ -1919,7 +1954,7 @@ async function pushPayload(
         );
       }
     }
-    onProgress?.((++done / Math.max(tasks.length, 1)) * 100);
+    onProgress?.((++done / Math.max(all, 1)) * 100);
   };
   const worker = async () => {
     while (!failed && next < tasks.length) {
@@ -1963,6 +1998,28 @@ function uses() {
     required: true,
   });
 }
+const PRESETS = {
+  en: [
+    { name: "Identity documents", title: "Identity documents", instructions: "Please upload a clear copy of your identity document (both sides) and, if requested, a proof of address. Files are encrypted in your browser." },
+    { name: "Contract documents", title: "Signed contract documents", instructions: "Please upload the signed contract and its annexes as PDF files. Name each file clearly." },
+    { name: "Invoices and receipts", title: "Invoices and receipts", instructions: "Please upload the invoices or receipts for the period concerned, one file per document." },
+  ],
+  fr: [
+    { name: "Pièces d’identité", title: "Pièces d’identité", instructions: "Merci de déposer une copie lisible de votre pièce d’identité (recto et verso) et, si demandé, un justificatif de domicile. Les fichiers sont chiffrés dans votre navigateur." },
+    { name: "Documents contractuels", title: "Documents contractuels signés", instructions: "Merci de déposer le contrat signé et ses annexes au format PDF. Nommez clairement chaque fichier." },
+    { name: "Factures et justificatifs", title: "Factures et justificatifs", instructions: "Merci de déposer les factures ou justificatifs de la période concernée, un fichier par document." },
+  ],
+  es: [
+    { name: "Documentos de identidad", title: "Documentos de identidad", instructions: "Suba una copia legible de su documento de identidad (anverso y reverso) y, si se solicita, un justificante de domicilio. Los archivos se cifran en su navegador." },
+    { name: "Documentos contractuales", title: "Documentos contractuales firmados", instructions: "Suba el contrato firmado y sus anexos en formato PDF. Nombre claramente cada archivo." },
+    { name: "Facturas y justificantes", title: "Facturas y justificantes", instructions: "Suba las facturas o justificantes del periodo correspondiente, un archivo por documento." },
+  ],
+  sk: [
+    { name: "Doklady totožnosti", title: "Doklady totožnosti", instructions: "Nahrajte čitateľnú kópiu dokladu totožnosti (obe strany) a prípadne doklad o adrese. Súbory sa šifrujú vo vašom prehliadači." },
+    { name: "Zmluvné dokumenty", title: "Podpísané zmluvné dokumenty", instructions: "Nahrajte podpísanú zmluvu a prílohy vo formáte PDF. Každý súbor jasne pomenujte." },
+    { name: "Faktúry a doklady", title: "Faktúry a doklady", instructions: "Nahrajte faktúry alebo doklady za príslušné obdobie, jeden súbor na dokument." },
+  ],
+};
 function editor(deposit) {
   top(t(deposit ? "deposit" : "send"));
   const form = el("form", { class: "card fields narrow" }),
@@ -1986,7 +2043,15 @@ function editor(deposit) {
       remind: mailRemind.checked,
     });
   let ctl = null,
+    rs = null,
     usesTouched = false;
+  if (OUTLOOK) {
+    // The recipients are already in the message: one opening each, no address entry here.
+    const n = parseInt(QUERY.get("n") || "0", 10) || 0;
+    count.value = Math.min(Math.max(n, 1), settings.config.maxUses);
+    usesTouched = true;
+    if (!n) form.dataset.noRcpt = "1";
+  }
   // One opening per recipient unless the user chose another number themselves.
   count.addEventListener("input", () => (usesTouched = true));
   mailTo.node.addEventListener("rcptchange", () => {
@@ -1999,12 +2064,74 @@ function editor(deposit) {
     { type: "button", class: "danger", hidden: true, onclick: () => ctl?.abort() },
     t("cancel"),
   );
-  if (deposit)
+  if (deposit) {
+    const tpl = el("select", { "aria-label": t("template") }),
+      saved = [],
+      presets = PRESETS[locale] || PRESETS.en,
+      pick = () => {
+        const v = tpl.value;
+        return v[0] === "p" ? presets[+v.slice(1)] : saved.find((x) => "s" + x.id === v);
+      },
+      drawTemplates = () => {
+        tpl.replaceChildren(
+          el("option", { value: "" }, t("templateNone")),
+          ...presets.map((p, i) => el("option", { value: "p" + i }, p.name)),
+          ...saved.map((x) => el("option", { value: "s" + x.id }, "★ " + x.name)),
+        );
+      },
+      loadTemplates = async () => {
+        saved.splice(0, saved.length, ...(await request("/api/employee/templates")).items);
+        drawTemplates();
+      },
+      removeTemplate = button("templateDelete", async () => {
+        const x = pick();
+        if (!x?.id) return;
+        try {
+          await request("/api/employee/templates/" + x.id + "/delete", {});
+          await loadTemplates();
+          removeTemplate.hidden = true;
+          toast("templateDeleted");
+        } catch (e) {
+          failure(e, form);
+        }
+      });
+    removeTemplate.hidden = true;
+    drawTemplates();
+    loadTemplates().catch(() => {});
+    tpl.addEventListener("change", () => {
+      const x = pick();
+      removeTemplate.hidden = !x?.id;
+      if (x) {
+        title.value = x.title;
+        instructions.value = x.instructions;
+      }
+    });
     form.append(
+      field("template", tpl),
       field("titleField", title),
       field("instructions", instructions),
+      el(
+        "div",
+        { class: "row" },
+        button("templateSave", async () => {
+          const name = (prompt(t("templateName")) || "").trim();
+          if (!name) return;
+          try {
+            await request("/api/employee/templates", {
+              name,
+              title: title.value,
+              instructions: instructions.value,
+            });
+            await loadTemplates();
+            toast("templateSaved");
+          } catch (e) {
+            failure(e, form);
+          }
+        }),
+        removeTemplate,
+      ),
     );
-  else form.append(field("text", text), el("p", { class: "hint" }, t("textHint")), files.node);
+  } else form.append(field("text", text), el("p", { class: "hint" }, t("textHint")), files.node);
   form.append(
     pw.node,
     el(
@@ -2013,19 +2140,22 @@ function editor(deposit) {
       field("expires", expires),
       field("uses", count),
     ),
-    el(
-      "details",
-      { class: "email-more mail-direct" },
-      el("summary", {}, t("mailDirect")),
-      el(
-        "div",
-        { class: "email-more-body" },
-        field("emailTo", mailTo.node),
-        field("emailMessage", mailMsg),
-        el("label", { class: "check" }, mailCopy, t("emailCopy")),
-        el("label", { class: "check" }, mailRemind, t("emailRemind")),
-      ),
-    ),
+    form.dataset.noRcpt ? el("p", { class: "hint" }, t("outlookNoRcpt")) : "",
+    OUTLOOK
+      ? ""
+      : el(
+          "details",
+          { class: "email-more mail-direct" },
+          el("summary", {}, t("mailDirect")),
+          el(
+            "div",
+            { class: "email-more-body" },
+            field("emailTo", mailTo.node),
+            field("emailMessage", mailMsg),
+            el("label", { class: "check" }, mailCopy, t("emailCopy")),
+            el("label", { class: "check" }, mailRemind, t("emailRemind")),
+          ),
+        ),
     el(
       "button",
       { type: "submit", class: "primary submit" },
@@ -2093,44 +2223,88 @@ function editor(deposit) {
           prefill(),
         );
       } else {
-        const fragment = C.random(32),
-          key = await C.rootKey(
+        if (!rs) {
+          const fragment = C.random(32),
+            key = await C.rootKey(
+              fragment,
+              salt,
+              pw.enabled.checked ? pw.input.value : "",
+            );
+          const created = await request("/api/employee/links", {
+            token,
+            kind: "secret",
+            lang: locale,
+            expiresIn: +expires.value,
+            limit: +count.value,
+            crypto,
+            proof,
+          });
+          rs = {
+            token,
             fragment,
-            salt,
-            pw.enabled.checked ? pw.input.value : "",
-          );
-        const created = await request("/api/employee/links", {
-          token,
-          kind: "secret",
-          lang: locale,
-          expiresIn: +expires.value,
-          limit: +count.value,
-          crypto,
-          proof,
-        });
-        createdId = created.id;
+            key,
+            proof,
+            created,
+            limit: +count.value,
+            password: pw.enabled.checked,
+            files: await files.pack(),
+            text: text.value,
+          };
+          // Without a password the key can be kept for this tab only, so a reload can resume the upload.
+          if (!pw.enabled.checked && !OUTLOOK)
+            rs.save = () => {
+              try {
+                sessionStorage.setItem(
+                  "ss-resume",
+                  JSON.stringify({
+                    token,
+                    fragment: C.url64(fragment),
+                    salt: C.b64(salt),
+                    uploadToken: rs.u.uploadToken,
+                    metas: rs.metas,
+                    id: created.id,
+                    expires: created.expires,
+                    limit: rs.limit,
+                  }),
+                );
+              } catch {}
+            };
+        }
+        createdId = rs.created.id;
+        const link = location.origin + "/s/" + rs.token + "#k=" + C.url64(rs.fragment);
         ctl = new AbortController();
         progress.hidden = false;
         cancelBtn.hidden = false;
         await pushPayload(
-          "/api/employee/links/" + token + "/uploads",
-          key,
-          await files.pack(),
-          text.value,
-          proof,
+          "/api/employee/links/" + rs.token + "/uploads",
+          rs.key,
+          rs.files,
+          rs.text,
+          rs.proof,
           null,
           progressUi(progress, status),
           ctl.signal,
+          rs,
         );
         cancelBtn.hidden = true;
+        try {
+          sessionStorage.removeItem("ss-resume");
+        } catch {}
+        const done = rs;
+        rs = null;
+        if (OUTLOOK && !done.password && (await insertInMail(link, "s"))) {
+          progress.hidden = true;
+          status.textContent = "✓ " + t("outlookDone");
+          return;
+        }
         showResult(
-          location.origin + "/s/" + token + "#k=" + C.url64(fragment),
+          link,
           null,
-          pw.enabled.checked,
+          done.password,
           {
-            expires: created.expires,
-            limit: +count.value,
-            id: created.id,
+            expires: done.created.expires,
+            limit: done.limit,
+            id: done.created.id,
             kind: "secret",
           },
           prefill(),
@@ -2139,6 +2313,16 @@ function editor(deposit) {
     } catch (error) {
       cancelBtn.hidden = true;
       progress.hidden = true;
+      if (canResume(rs, error, ctl?.signal)) {
+        // Connection lost for good: the link is kept and the same button resumes the upload.
+        submit.disabled = false;
+        status.textContent = t("uploadInterrupted");
+        return;
+      }
+      rs = null;
+      try {
+        sessionStorage.removeItem("ss-resume");
+      } catch {}
       if (createdId)
         request("/api/employee/links/" + createdId + "/revoke", {}).catch(() => {});
       if (ctl?.signal.aborted) {
@@ -2152,7 +2336,92 @@ function editor(deposit) {
       status.textContent = "";
     }
   });
+  const pending = !deposit && !OUTLOOK && pendingResume();
+  if (pending) app.append(pending);
   app.append(form);
+}
+function pendingResume() {
+  let saved = null;
+  try {
+    saved = JSON.parse(sessionStorage.getItem("ss-resume") || "null");
+  } catch {}
+  return saved?.expires > Date.now() / 1000 ? resumeCard(saved) : null;
+}
+// After a reload: pick the same files again and the upload goes on where it stopped.
+function resumeCard(saved) {
+  const input = el("input", { type: "file", multiple: true }),
+    bar = el("progress", { max: 100, value: 0, hidden: true }),
+    status = el("p", { class: "status", role: "status" }),
+    card = el(
+      "section",
+      { class: "card narrow fields" },
+      el("h3", {}, t("resumeTitle")),
+      el("p", { class: "muted" }, t("resumeHelp")),
+      field("resumeFiles", input),
+    ),
+    forget = () => {
+      try {
+        sessionStorage.removeItem("ss-resume");
+      } catch {}
+    },
+    go = button(
+      "resumeUpload",
+      async () => {
+        card.querySelectorAll(".error").forEach((n) => n.remove());
+        go.disabled = true;
+        try {
+          const picked = [...input.files],
+            list = saved.metas.map((m) => picked.find((f) => f.name === m.name && f.size === m.size));
+          if (list.some((f) => !f)) throw new Error("resumeMismatch");
+          const key = await C.rootKey(C.fromUrl(saved.fragment), C.unb64(saved.salt), ""),
+            known = (await request("/api/public/uploads/" + saved.uploadToken + "/status")).files,
+            done = new Set();
+          for (const [id, idx] of Object.entries(known)) {
+            const f = saved.metas.findIndex((m) => m.id === id);
+            if (f >= 0) for (const i of idx) done.add(f + ":" + i);
+          }
+          bar.hidden = false;
+          await pushPayload(
+            null,
+            key,
+            list,
+            "",
+            undefined,
+            null,
+            progressUi(bar, status),
+            undefined,
+            { u: { uploadToken: saved.uploadToken }, metas: saved.metas, done },
+          );
+          forget();
+          app.replaceChildren();
+          showResult(
+            location.origin + "/s/" + saved.token + "#k=" + saved.fragment,
+            null,
+            false,
+            { expires: saved.expires, limit: saved.limit, id: saved.id, kind: "secret" },
+            { to: [], message: "", copy: false, remind: false },
+          );
+        } catch (e) {
+          if (e.message === "unavailable" || e.message === "not_found") forget();
+          bar.hidden = true;
+          status.textContent = "";
+          failure(e, card);
+          go.disabled = false;
+        }
+      },
+      "primary",
+    );
+  card.append(
+    go,
+    button("resumeAbandon", async () => {
+      await request("/api/employee/links/" + saved.id + "/revoke", {}).catch(() => {});
+      forget();
+      card.remove();
+    }),
+    bar,
+    status,
+  );
+  return card;
 }
 function linkCopy(label, url) {
   const input = el("input", {
@@ -2352,6 +2621,11 @@ function emailForm(url, password, prefill) {
   });
   return form;
 }
+async function insertInMail(url, kind, password = false) {
+  if (!(await loadOffice()) || !window.Office?.context?.ui?.messageParent) return false;
+  window.Office.context.ui.messageParent(JSON.stringify({ url, password, kind }));
+  return true;
+}
 function showResult(url, recovery, password, details, prefill) {
   top(t("ready"));
   const chip = (text) => el("span", { class: "chip" }, text),
@@ -2388,8 +2662,10 @@ function showResult(url, recovery, password, details, prefill) {
     );
   }
   if (password) card.append(el("p", { class: "notice" }, t("separate")));
-  const mailForm = emailForm(url, password, prefill);
-  if (prefill?.to?.length) {
+  const mailForm = OUTLOOK ? el("form", { hidden: true }) : emailForm(url, password, prefill);
+  if (OUTLOOK) {
+    // nothing to send from here: the message itself carries the link
+  } else if (prefill?.to?.length) {
     const line = el("p", { class: "status ok" }, t("emailQueued") + " — " + prefill.to.join(", ")),
       another = button("emailAnother", () => {
         another.remove();
@@ -2407,14 +2683,15 @@ function showResult(url, recovery, password, details, prefill) {
     });
     card.append(line, another, mailForm);
   } else card.append(mailForm);
-  card.append(
-    el(
-      "div",
-      { class: "result-actions" },
-      qrBlock(url),
-      button("another", () => location.assign(OUTLOOK ? "/app?outlook=1" : "/app")),
-    ),
-  );
+  if (!OUTLOOK)
+    card.append(
+      el(
+        "div",
+        { class: "result-actions" },
+        qrBlock(url),
+        button("another", () => location.assign("/app")),
+      ),
+    );
   app.append(card);
   if (OUTLOOK)
     loadOffice().then((ok) => {
@@ -2423,12 +2700,12 @@ function showResult(url, recovery, password, details, prefill) {
           el("p", { class: "notice" }, t("outlookInserted")),
           button(
             "outlookInsert",
-            () => window.Office.context.ui.messageParent(JSON.stringify({ url, password: !!password })),
+            () => insertInMail(url, details.kind === "deposit" ? "d" : "s", !!password),
             "primary",
           ),
         );
     });
-  if (prefill?.to?.length) card.querySelector(".email-form").requestSubmit();
+  if (!OUTLOOK && prefill?.to?.length) card.querySelector(".email-form").requestSubmit();
 }
 function download(blob, name) {
   const url = URL.createObjectURL(blob),

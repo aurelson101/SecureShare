@@ -2,6 +2,11 @@
 declare(strict_types=1);
 require __DIR__ . "/../app/bootstrap.php";
 use function SecureShare\{
+    addUses,
+    deleteTemplate,
+    saveTemplate,
+    templates,
+    uploadStatus,
     db,
     env,
     config,
@@ -207,6 +212,27 @@ try {
         respond(["expires" => extend($m[1], $a, body())]);
     }
     if (
+        preg_match('~^/api/employee/links/([a-f0-9]{32})/uses$~D', $p, $m) &&
+        $method === "POST"
+    ) {
+        respond(["max" => addUses($m[1], $a, body())]);
+    }
+    if ($p === "/api/employee/templates") {
+        if ($method === "GET") {
+            respond(["items" => templates($a)]);
+        }
+        if ($method === "POST") {
+            respond(saveTemplate($a, body()), 201);
+        }
+    }
+    if (
+        preg_match('~^/api/employee/templates/([a-f0-9]{32})/delete$~D', $p, $m) &&
+        $method === "POST"
+    ) {
+        deleteTemplate($m[1], $a);
+        respond(["deleted" => true]);
+    }
+    if (
         preg_match('~^/api/employee/links/([a-f0-9]{32})/timeline$~D', $p, $m) &&
         $method === "GET"
     ) {
@@ -333,6 +359,12 @@ try {
         $raw = file_get_contents("php://input", false, null, 0, 1048593);
         check(is_string($raw));
         respond(chunk($m[1], $m[2], (int) $m[3], $raw));
+    }
+    if (
+        preg_match('~^/api/public/uploads/([\w-]{43})/status$~D', $p, $m) &&
+        $method === "GET"
+    ) {
+        respond(uploadStatus($m[1]));
     }
     if (
         preg_match('~^/api/public/uploads/([\w-]{43})/complete$~D', $p, $m) &&

@@ -162,6 +162,17 @@ function db(): PDO
         }
         $db->exec("PRAGMA user_version=9");
     }
+    if ((int) $db->query("PRAGMA user_version")->fetchColumn() === 9) {
+        $has = false;
+        foreach ($db->query("PRAGMA table_info(events)") as $col) {
+            $has = $has || $col["name"] === "recipient";
+        }
+        if (!$has) {
+            $db->exec("ALTER TABLE events ADD COLUMN recipient TEXT NOT NULL DEFAULT ''");
+        }
+        $db->exec("CREATE TABLE IF NOT EXISTS templates(id TEXT PRIMARY KEY,owner TEXT NOT NULL,name TEXT NOT NULL,title TEXT NOT NULL DEFAULT '',instructions TEXT NOT NULL DEFAULT '',updated INTEGER NOT NULL,UNIQUE(owner,name))");
+        $db->exec("PRAGMA user_version=10");
+    }
     if ((int) $db->query("PRAGMA user_version")->fetchColumn() < 4) {
         $db->exec(
             "CREATE INDEX IF NOT EXISTS events_link ON events(link_id,at);" .
@@ -232,7 +243,7 @@ function event(string $name, ?array $link = null, int $bytes = 0): void
             $bytes,
         ];
         $prev = (string) sql("SELECT chain FROM events WHERE chain<>'' ORDER BY rowid DESC LIMIT 1")->fetchColumn();
-        sql("INSERT INTO events(id,at,event,link_id,email,kind,bytes) VALUES(?,?,?,?,?,?,?)", $row);
+        sql("INSERT INTO events(id,at,event,link_id,email,kind,bytes,recipient) VALUES(?,?,?,?,?,?,?,?)", [...$row, (string) ($link["recipient"] ?? "")]);
         sql("UPDATE events SET chain=? WHERE id=?", [eventChain($prev, $row), $eventId]);
         if ($name === "retrieval_client_ack" && ($link["recipient"] ?? "") !== "") {
             sql("INSERT INTO settings(key,value,updated) VALUES(?,?,?)", ["who:" . $eventId, $link["recipient"], time()]);

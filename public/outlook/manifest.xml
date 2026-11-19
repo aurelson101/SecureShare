@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <OfficeApp xmlns="http://schemas.microsoft.com/office/appforoffice/1.1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:bt="http://schemas.microsoft.com/office/officeappbasictypes/1.0" xmlns:mailappor="http://schemas.microsoft.com/office/mailappversionoverrides/1.0" xsi:type="MailApp">
   <Id>1ee405ba-abbe-491d-b3a8-0191166baa7d</Id>
-  <Version>1.0.0.0</Version>
+  <Version>1.2.0.0</Version>
   <ProviderName>SecureShare</ProviderName>
   <DefaultLocale>fr-FR</DefaultLocale>
   <DisplayName DefaultValue="SecureShare"/>
@@ -60,7 +60,22 @@
                       <bt:Image size="80" resid="Icon.80"/>
                     </Icon>
                     <Action xsi:type="ExecuteFunction">
-                      <FunctionName>openDialog</FunctionName>
+                      <FunctionName>openSend</FunctionName>
+                    </Action>
+                  </Control>
+                  <Control xsi:type="Button" id="SecureShareDeposit">
+                    <Label resid="Deposit.Label"/>
+                    <Supertip>
+                      <Title resid="Deposit.Label"/>
+                      <Description resid="Deposit.Tip"/>
+                    </Supertip>
+                    <Icon>
+                      <bt:Image size="16" resid="Icon.16"/>
+                      <bt:Image size="32" resid="Icon.32"/>
+                      <bt:Image size="80" resid="Icon.80"/>
+                    </Icon>
+                    <Action xsi:type="ExecuteFunction">
+                      <FunctionName>openDeposit</FunctionName>
                     </Action>
                   </Control>
                 </Group>
@@ -80,10 +95,12 @@
         </bt:Urls>
         <bt:ShortStrings>
           <bt:String id="Group.Label" DefaultValue="SecureShare"/>
-          <bt:String id="Button.Label" DefaultValue="Lien sécurisé"/>
+          <bt:String id="Button.Label" DefaultValue="Envoyer en sécurisé"/>
+          <bt:String id="Deposit.Label" DefaultValue="Demander des fichiers"/>
         </bt:ShortStrings>
         <bt:LongStrings>
-          <bt:String id="Button.Tip" DefaultValue="Créer un lien chiffré de bout en bout et l'insérer dans ce message."/>
+          <bt:String id="Button.Tip" DefaultValue="Chiffrer un texte ou des fichiers et insérer le lien dans ce message."/>
+          <bt:String id="Deposit.Tip" DefaultValue="Insérer un lien de dépôt : le destinataire vous envoie ses fichiers chiffrés."/>
         </bt:LongStrings>
       </Resources>
     </VersionOverrides>

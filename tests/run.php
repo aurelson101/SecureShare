@@ -997,4 +997,91 @@ test("long expiries, copy/reminder queueing, per-user quota and APP_KEY rotation
     sql("DELETE FROM settings WHERE key='outbox:rot'");
 });
 
+test("openings can be added to a live link, by its owner, within the global maximum", function () use ($a, $b) {
+    [$t, $l] = newLink(["limit" => 1]);
+    ready($l);
+    eq(SecureShare\addUses($l["id"], $a, ["add" => 2]), 3);
+    eq((int) sql("SELECT max_uses FROM links WHERE id=?", [$l["id"]])->fetchColumn(), 3);
+    rejects(fn() => SecureShare\addUses($l["id"], $b, ["add" => 1]), 404);
+    rejects(fn() => SecureShare\addUses($l["id"], $a, ["add" => 0]), 400);
+    rejects(fn() => SecureShare\addUses($l["id"], $a, ["add" => 26]), 400);
+    rejects(fn() => SecureShare\addUses($l["id"], $a, ["add" => "2"]), 400);
+    eq(SecureShare\addUses($l["id"], $a, ["add" => 25]), 28);
+    eq(sql("SELECT COUNT(*) FROM events WHERE link_id=? AND event='uses_added'", [$l["id"]])->fetchColumn() >= 2, true);
+});
+test("an interrupted upload reports the chunks already stored and accepts the same chunk again", function () use ($a) {
+    [$t, $l] = newLink();
+    $f = bin2hex(random_bytes(16));
+    $u = reserve($l, ["manifest" => base64_encode(random_bytes(64)), "files" => [["id" => $f, "bytes" => 3 * 1048592, "chunks" => 3]]]);
+    chunk($u["uploadToken"], $f, 0, str_repeat("c", 1048592));
+    chunk($u["uploadToken"], $f, 2, str_repeat("d", 1048592));
+    eq(json_decode(json_encode(SecureShare\uploadStatus($u["uploadToken"])), true), ["files" => [$f => [0, 2]]]);
+    chunk($u["uploadToken"], $f, 0, str_repeat("c", 1048592));
+    chunk($u["uploadToken"], $f, 1, str_repeat("e", 1048592));
+    eq(SecureShare\uploadStatus($u["uploadToken"])["files"]->$f, [0, 1, 2]);
+    rejects(fn() => SecureShare\uploadStatus(token()), 410);
+    complete($u["uploadToken"]);
+    rejects(fn() => SecureShare\uploadStatus($u["uploadToken"]), 410);
+});
+test("deposit templates: save, update by name, cap of 20, owner-only deletion", function () use ($a, $b) {
+    sql("DELETE FROM templates");
+    $id = SecureShare\saveTemplate($a, ["name" => "IDs", "title" => "Identity", "instructions" => "Upload both sides"])["id"];
+    eq(SecureShare\saveTemplate($a, ["name" => "IDs", "title" => "Identity 2", "instructions" => ""])["id"], $id);
+    $list = SecureShare\templates($a);
+    eq(count($list), 1);
+    eq($list[0]["title"], "Identity 2");
+    eq(SecureShare\templates($b), []);
+    rejects(fn() => SecureShare\saveTemplate($a, ["name" => "", "title" => "x"]), 400);
+    rejects(fn() => SecureShare\saveTemplate($a, ["name" => str_repeat("n", 61)]), 400);
+    rejects(fn() => SecureShare\saveTemplate($a, ["name" => "x", "title" => ["array"]]), 400);
+    for ($i = 2; $i <= 20; $i++) {
+        SecureShare\saveTemplate($a, ["name" => "T" . $i]);
+    }
+    rejects(fn() => SecureShare\saveTemplate($a, ["name" => "one too many"]), 400);
+    rejects(fn() => SecureShare\deleteTemplate($id, $b), 404);
+    SecureShare\deleteTemplate($id, $a);
+    eq(count(SecureShare\templates($a)), 19);
+    sql("DELETE FROM templates");
+});
+test("the mailbox that opened a link shows in the owner's timeline only, and is dropped once the link ends", function () use ($a) {
+    [$t, $l] = newLink(["limit" => 2]);
+    ready($l);
+    SecureShare\event("retrieval_authorized", $l + ["recipient" => "bob@example.test"]);
+    $own = SecureShare\linkTimeline($l["id"], $a);
+    eq(in_array("bob@example.test", array_column($own, "recipient"), true), true);
+    eq(array_unique(array_column(SecureShare\linkTimeline($l["id"], null), "recipient")), [""]);
+    SecureShare\revoke($l["id"], $a);
+    SecureShare\cleanup();
+    eq(array_unique(array_column(SecureShare\linkTimeline($l["id"], $a), "recipient")), [""]);
+});
+test("weekly digest lists a user's open links; sent on Mondays only; none without links", function () use ($a, $b) {
+    sql("UPDATE links SET status='REVOKED' WHERE owner='alice'");
+    eq(SecureShare\linkDigestFor("alice"), null);
+    [$t, $l] = newLink(["limit" => 3]);
+    ready($l);
+    $d = SecureShare\linkDigestFor("alice");
+    eq($d["email"], "alice@example.test");
+    eq(str_contains($d["subject"], "(1)"), true);
+    eq(str_contains($d["html"], substr($l["id"], 0, 8)), true);
+    eq(str_contains($d["html"], "0/3"), true);
+    eq(SecureShare\linkDigestFor("nobody"), null);
+    sql("DELETE FROM jobs WHERE name LIKE 'digest:%'");
+    SecureShare\sendLinkDigests(new DateTimeImmutable("2026-11-19 09:00", SecureShare\appZone()));
+    eq((int) sql("SELECT COUNT(*) FROM jobs WHERE name LIKE 'digest:%'")->fetchColumn(), 0);
+    SecureShare\sendLinkDigests(new DateTimeImmutable("2026-11-16 07:00", SecureShare\appZone()));
+    eq((int) sql("SELECT COUNT(*) FROM jobs WHERE name LIKE 'digest:%'")->fetchColumn(), 0);
+    SecureShare\sendLinkDigests(new DateTimeImmutable("2026-11-16 09:00", SecureShare\appZone()));
+    eq((int) sql("SELECT COUNT(*) FROM jobs WHERE name LIKE 'digest:2026-11-16:%'")->fetchColumn() >= 1, true);
+    sql("DELETE FROM jobs WHERE name LIKE 'digest:%'");
+});
+test("mail watch alerts tech support when invitations give up or notifications pile up", function () use ($a) {
+    sql("DELETE FROM jobs WHERE name LIKE 'anomaly:mail:%'");
+    $before = SecureShare\mailWatch();
+    SecureShare\event("link_email_failed", ["id" => null, "email" => ""]);
+    $after = SecureShare\mailWatch();
+    eq($after["gaveUp"], $before["gaveUp"] + 1);
+    eq((int) sql("SELECT COUNT(*) FROM jobs WHERE name LIKE 'anomaly:mail:%'")->fetchColumn(), 1);
+    sql("DELETE FROM jobs WHERE name LIKE 'anomaly:mail:%'");
+});
+
 echo "TOTAL $count PASSED\n";

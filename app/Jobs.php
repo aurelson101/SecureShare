@@ -77,6 +77,7 @@ function cleanup(): array
         );
         sql("DELETE FROM link_tokens WHERE link_id IN (SELECT id FROM links WHERE status='DELETED')");
         sql("UPDATE transfers SET recipient='' WHERE recipient<>'' AND state<>'ACTIVE'");
+        sql("UPDATE events SET recipient='' WHERE recipient<>'' AND link_id IN (SELECT id FROM links WHERE status NOT IN ('ACTIVE','UPLOADING'))");
         sql("DELETE FROM settings WHERE key LIKE 'who:%' AND updated<?", [$now - 604800]);
         foreach (glob(root() . "/objects/*") ?: [] as $file) {
             if (
@@ -1190,6 +1191,79 @@ function opsAlert(string $key, string $subject, string $detail): void
         true,
     );
 }
+// Alert tech support when e-mails keep failing (invitations that gave up, notifications stuck in retry).
+function mailWatch(): array
+{
+    $since = time() - 3600;
+    $gaveUp = (int) sql("SELECT COUNT(*) FROM events WHERE at>? AND event='link_email_failed'", [$since])->fetchColumn();
+    $stuck = (int) sql(
+        "SELECT COUNT(*) FROM jobs WHERE state IN ('RETRY','FAILED','AMBIGUOUS') AND updated>? AND (name LIKE 'notification:%' OR name LIKE 'digest:%' OR name LIKE 'weekly:%')",
+        [$since],
+    )->fetchColumn();
+    if ($gaveUp >= 1 || $stuck >= 3) {
+        opsAlert("mail", "E-mails en échec · Mail delivery failing", "Invitations abandonnées : " . $gaveUp . " · Notifications en échec : " . $stuck . " (dernière heure · last hour)");
+    }
+    return ["gaveUp" => $gaveUp, "stuck" => $stuck];
+}
+// Weekly reminder of the links a user still has open (metadata only), built per owner.
+function linkDigestFor(string $owner): ?array
+{
+    $now = time();
+    $rows = sql("SELECT id,kind,created,expires,max_uses,used,email,lang FROM links WHERE owner=? AND status='ACTIVE' AND expires>? ORDER BY expires LIMIT 15", [$owner, $now])->fetchAll();
+    if (!$rows) {
+        return null;
+    }
+    $total = (int) sql("SELECT COUNT(*) FROM links WHERE owner=? AND status='ACTIVE' AND expires>?", [$owner, $now])->fetchColumn();
+    $email = "";
+    foreach ($rows as $r) {
+        if (filter_var($r["email"], FILTER_VALIDATE_EMAIL)) {
+            $email = $r["email"];
+            break;
+        }
+    }
+    if ($email === "") {
+        return null;
+    }
+    $lang = normLang((string) sql("SELECT lang FROM links WHERE owner=? ORDER BY created DESC LIMIT 1", [$owner])->fetchColumn());
+    $T = [
+        "fr" => ["Vos liens encore ouverts (%d)", "Liens encore ouverts", "Vous avez %d lien(s) encore actif(s). Supprimez ceux dont vous n’avez plus besoin.", ["secret" => "Envoi", "deposit" => "Dépôt"], "expire le", "ouvertures", "… et %d autre(s)", "Gérer mes liens", "Ce message ne contient ni fichier, ni lien d’accès."],
+        "en" => ["Your open links (%d)", "Open links", "You have %d link(s) still active. Delete the ones you no longer need.", ["secret" => "Send", "deposit" => "Deposit"], "expires", "openings", "… and %d more", "Manage my links", "This message contains no files or access links."],
+        "es" => ["Sus enlaces abiertos (%d)", "Enlaces abiertos", "Tiene %d enlace(s) aún activo(s). Elimine los que ya no necesite.", ["secret" => "Envío", "deposit" => "Depósito"], "caduca el", "aperturas", "… y %d más", "Gestionar mis enlaces", "Este mensaje no contiene archivos ni enlaces de acceso."],
+        "sk" => ["Vaše otvorené odkazy (%d)", "Otvorené odkazy", "Máte %d stále aktívnych odkazov. Zmažte tie, ktoré už nepotrebujete.", ["secret" => "Odoslanie", "deposit" => "Odovzdanie"], "vyprší", "otvorení", "… a ďalších %d", "Spravovať moje odkazy", "Táto správa neobsahuje súbory ani prístupové odkazy."],
+    ][$lang];
+    $lines = [sprintf($T[2], $total)];
+    foreach ($rows as $r) {
+        $when = (new \DateTimeImmutable("@" . (int) $r["expires"]))->setTimezone(appZone())->format("d/m/Y H:i");
+        $lines[] = ($T[3][$r["kind"]] ?? $r["kind"]) . " · " . substr($r["id"], 0, 8) . " · " . $T[4] . " " . $when . " · " . (int) $r["used"] . "/" . (int) $r["max_uses"] . " " . $T[5];
+    }
+    if ($total > count($rows)) {
+        $lines[] = sprintf($T[6], $total - count($rows));
+    }
+    return [
+        "email" => $email,
+        "subject" => "[" . settings()["mailFromName"] . "] " . sprintf($T[0], $total),
+        "html" => mailLayout($T[1], $lines, [[$T[7], "/oauth2/start?rd=" . rawurlencode("/app"), true]], $T[8], $lang),
+    ];
+}
+// Mondays from 08:00 (and until Tuesday, to survive a short outage): one mail per user with open links.
+function sendLinkDigests(\DateTimeImmutable $now): void
+{
+    $monday = $now->modify("monday this week")->setTime(8, 0);
+    if ($now < $monday || $now > $monday->modify("+2 days")) {
+        return;
+    }
+    $week = $monday->format("Y-m-d");
+    foreach (sql("SELECT DISTINCT owner FROM links WHERE status='ACTIVE' AND expires>? ORDER BY owner LIMIT 200", [time()])->fetchAll(\PDO::FETCH_COLUMN) as $owner) {
+        $name = "digest:" . $week . ":" . substr(hash("sha256", $owner), 0, 16);
+        if (sql("SELECT 1 FROM jobs WHERE name=? AND state='DONE'", [$name])->fetchColumn()) {
+            continue;
+        }
+        job($name, function () use ($owner) {
+            $d = linkDigestFor($owner);
+            return $d ? graphMail($d["email"], $d["subject"], $d["html"]) : ["status" => 202, "skipped" => true];
+        }, true);
+    }
+}
 function securityWatch(): array
 {
     $since = time() - 600;
@@ -1252,6 +1326,8 @@ function tick(): void
             return ["certificate" => $c];
         });
         job("security:" . intdiv(time(), 600), fn() => securityWatch());
+        job("mailwatch:" . intdiv(time(), 600), fn() => mailWatch());
+        sendLinkDigests($now);
         warnExpiring();
         sendEventNotifications();
         retryPendingReports();
