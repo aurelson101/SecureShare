@@ -548,8 +548,8 @@ async function myLinks() {
             button("addUse", () =>
               act("/api/employee/links/" + row.id + "/uses", { add: 1 }, "usesAddedOk"),
             ),
-            button("extend24", () => extend(row, 86400)),
-            button("extend7", () => extend(row, 604800)),
+            ...(row.expires < Date.now() / 1000 + 86400 ? [button("extend24", () => extend(row, 86400))] : []),
+            ...(row.expires < Date.now() / 1000 + 604800 ? [button("extend7", () => extend(row, 604800))] : []),
           );
         if (live)
           actions.append(
@@ -1973,7 +1973,7 @@ async function pushPayload(
   return u.id;
 }
 function expiry() {
-  return el(
+  const select = el(
     "select",
     {},
     ...[
@@ -1988,6 +1988,16 @@ function expiry() {
       el("option", { value, selected: value === 86400 }, t(key)),
     ),
   );
+  try {
+    const last = localStorage.getItem("ss-expiry");
+    if (last && [...select.options].some((o) => o.value === last)) select.value = last;
+  } catch {}
+  select.addEventListener("change", () => {
+    try {
+      localStorage.setItem("ss-expiry", select.value);
+    } catch {}
+  });
+  return select;
 }
 function uses() {
   return el("input", {
@@ -2292,10 +2302,10 @@ function editor(deposit) {
         } catch {}
         const done = rs;
         rs = null;
-        if (OUTLOOK && !done.password && (await insertInMail(link, "s"))) {
-          progress.hidden = true;
-          status.textContent = "✓ " + t("outlookDone");
-          return;
+        let manual = false;
+        if (OUTLOOK && !done.password) {
+          await insertInMail(link, "s", false, { expires: done.created.expires, limit: done.limit });
+          manual = true; // still here: the add-in could not insert the link
         }
         showResult(
           link,
@@ -2306,6 +2316,7 @@ function editor(deposit) {
             limit: done.limit,
             id: done.created.id,
             kind: "secret",
+            manual,
           },
           prefill(),
         );
@@ -2621,10 +2632,19 @@ function emailForm(url, password, prefill) {
   });
   return form;
 }
-async function insertInMail(url, kind, password = false) {
+// Hands the link to the add-in, which puts it in the message and closes this window. If the window is
+// still here after the answer (or 12 s), the link could not be inserted and the caller shows it for copying.
+async function insertInMail(url, kind, password = false, info = {}) {
   if (!(await loadOffice()) || !window.Office?.context?.ui?.messageParent) return false;
-  window.Office.context.ui.messageParent(JSON.stringify({ url, password, kind }));
-  return true;
+  const ui = window.Office.context.ui,
+    answer = new Promise((resolve) => {
+      try {
+        ui.addHandlerAsync(window.Office.EventType.DialogParentMessageReceived, (arg) => resolve(arg.message), () => {});
+      } catch {}
+    });
+  ui.messageParent(JSON.stringify({ url, password, kind, ...info }));
+  await Promise.race([answer, new Promise((r) => setTimeout(r, 12000))]);
+  return false;
 }
 function showResult(url, recovery, password, details, prefill) {
   top(t("ready"));
@@ -2693,18 +2713,27 @@ function showResult(url, recovery, password, details, prefill) {
       ),
     );
   app.append(card);
-  if (OUTLOOK)
+  if (OUTLOOK) {
+    const manual = () => el("p", { class: "notice warning manual" }, t("outlookManual"));
+    if (details.manual) card.prepend(manual());
     loadOffice().then((ok) => {
       if (ok && window.Office?.context?.ui?.messageParent)
         card.prepend(
-          el("p", { class: "notice" }, t("outlookInserted")),
+          ...(details.manual ? [] : [el("p", { class: "notice" }, t("outlookInserted"))]),
           button(
             "outlookInsert",
-            () => insertInMail(url, details.kind === "deposit" ? "d" : "s", !!password),
+            async () => {
+              await insertInMail(url, details.kind === "deposit" ? "d" : "s", !!password, {
+                expires: details.expires,
+                limit: details.limit,
+              });
+              if (!card.querySelector(".manual")) card.prepend(manual());
+            },
             "primary",
           ),
         );
     });
+  }
   if (!OUTLOOK && prefill?.to?.length) card.querySelector(".email-form").requestSubmit();
 }
 function download(blob, name) {

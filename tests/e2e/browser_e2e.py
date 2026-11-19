@@ -225,9 +225,9 @@ try:
     @step("extend expiry by 24h and history lists events")
     def _():
         owner.goto("/app")
-        owner.js("H.waitFor(()=>H.btn('+24 h'))")
+        owner.js("H.waitFor(()=>H.btn('+24 h')||H.btn('+7 jours'))")
         before = owner.js("(async()=>{const r=await fetch('/api/employee/links');return (await r.json()).items[0].expires})()")
-        owner.js("H.btn('+24 h').click()")
+        owner.js("(H.btn('+24 h')||H.btn('+7 jours')).click()")
         owner.js("H.waitFor(()=>document.querySelector('#toast.visible'))")
         time.sleep(1.5)
         after = owner.js("(async()=>{const r=await fetch('/api/employee/links');return (await r.json()).items[0].expires})()")

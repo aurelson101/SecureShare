@@ -11,6 +11,16 @@ const DEPOSIT = {
   es: "Suba sus archivos de forma segura (cifrado de extremo a extremo):",
   sk: "Nahrajte súbory bezpečne (šifrované end-to-end):",
 };
+const LABEL = {
+  s: { fr: "Ouvrir le message sécurisé", en: "Open the secure message", es: "Abrir el mensaje seguro", sk: "Otvoriť zabezpečenú správu" },
+  d: { fr: "Déposer vos fichiers", en: "Upload your files", es: "Subir sus archivos", sk: "Nahrať súbory" },
+};
+const VALID = {
+  fr: (d, n) => "Valable jusqu’au " + d + " · " + n + (n > 1 ? " ouvertures" : " ouverture"),
+  en: (d, n) => "Valid until " + d + " · " + n + (n > 1 ? " openings" : " opening"),
+  es: (d, n) => "Válido hasta el " + d + " · " + n + (n > 1 ? " aperturas" : " apertura"),
+  sk: (d, n) => "Platí do " + d + " · počet otvorení: " + n,
+};
 const escapeHtml = (s) =>
   s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
@@ -44,28 +54,46 @@ function showDialog(event, mode, n) {
       return;
     }
     const dialog = result.value;
+    // The dialog stays open until the link is in the message; on failure it is told so and shows the link.
+    const fail = () => {
+      try {
+        dialog.messageChild("fail");
+      } catch {}
+    };
     dialog.addEventHandler(Office.EventType.DialogMessageReceived, (arg) => {
-      dialog.close();
       let message;
       try {
         message = JSON.parse(arg.message);
       } catch {
-        event.completed();
-        return;
+        return fail();
       }
       const link = message && message.url;
-      if (typeof link !== "string" || !link.startsWith(location.origin + "/") || link.length > 1200) {
-        event.completed();
-        return;
+      if (typeof link !== "string" || !link.startsWith(location.origin + "/") || link.length > 1200) return fail();
+      const lang = String(Office.context.displayLanguage || "fr").slice(0, 2).toLowerCase(),
+        kind = message.kind === "d" ? "d" : "s",
+        locale = String(Office.context.displayLanguage || "fr");
+      let note = "";
+      if (Number.isInteger(message.expires) && Number.isInteger(message.limit) && message.limit > 0 && message.limit <= 1000) {
+        let when = "";
+        try {
+          when = new Date(message.expires * 1000).toLocaleString(locale, { dateStyle: "short", timeStyle: "short" });
+        } catch {
+          when = new Date(message.expires * 1000).toISOString().slice(0, 16).replace("T", " ");
+        }
+        note = "<br><small>" + escapeHtml((VALID[lang] || VALID.fr)(when, message.limit)) + "</small>";
       }
-      const lang = String(Office.context.displayLanguage || "fr").slice(0, 2).toLowerCase();
       const html =
-        "<p>" + escapeHtml((message.kind === "d" ? DEPOSIT : TEXT)[lang] || TEXT.fr) + ' <a href="' + escapeHtml(link) + '">' + escapeHtml(link) + "</a></p>";
+        "<p>" + escapeHtml((kind === "d" ? DEPOSIT : TEXT)[lang] || TEXT.fr) + '<br><a href="' + escapeHtml(link) + '">' +
+        escapeHtml((LABEL[kind][lang] || LABEL[kind].fr)) + "</a>" + note + "</p>";
       const opts = { coercionType: Office.CoercionType.Html },
-        body = Office.context.mailbox.item.body;
+        body = Office.context.mailbox.item.body,
+        done = () => {
+          dialog.close();
+          event.completed();
+        };
       body.setSelectedDataAsync(html, opts, (r) => {
-        if (r.status === Office.AsyncResultStatus.Succeeded) return event.completed();
-        body.prependAsync(html, opts, () => event.completed());
+        if (r.status === Office.AsyncResultStatus.Succeeded) return done();
+        body.prependAsync(html, opts, (p) => (p.status === Office.AsyncResultStatus.Succeeded ? done() : fail()));
       });
     });
     dialog.addEventHandler(Office.EventType.DialogEventReceived, () => event.completed());
