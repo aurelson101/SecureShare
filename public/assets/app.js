@@ -163,6 +163,8 @@ const ICONS = {
   admin:
     '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/>',
   list: '<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>',
+  sliders:
+    '<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>',
   copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
 };
 function icon(name, size = 20) {
@@ -208,6 +210,16 @@ const extClass = (ext) =>
       : /^(ZIP|7Z|RAR|TAR|GZ)$/.test(ext)
         ? "zip"
         : "other";
+// Only this site's own deposit links become clickable (the "reply" link added by the sender).
+function linkified(text) {
+  const pre = el("pre", { class: "output-text" }),
+    origin = location.origin.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+    re = new RegExp("(" + origin + "/d/[A-Za-z0-9_-]{43})", "g");
+  text.split(re).forEach((part, i) =>
+    pre.append(i % 2 ? el("a", { href: part, rel: "noopener noreferrer" }, part) : document.createTextNode(part)),
+  );
+  return pre;
+}
 function fileBadge(name) {
   const ext = extOf(name);
   return el("span", { class: "ext " + extClass(ext) }, ext || "•");
@@ -293,6 +305,7 @@ function renderAccount() {
         ),
       ),
       item("/app", "list", t("menuLinks")),
+      item("/app?prefs=1", "sliders", t("menuPrefs")),
       identity.admin ? item("/admin", "admin", t("adminOpen")) : null,
       el("hr"),
       item("/signout", "logout", t("menuSignout")),
@@ -362,8 +375,57 @@ function signin(recovery = false) {
   if (recovery) card.append(button("retry", () => route()));
   app.replaceChildren(card);
 }
+function prefsPanel() {
+  top(t("prefsTitle"));
+  const p = identity.prefs || {},
+    chk = (name, key, on) =>
+      el("label", { class: "check" }, el("input", { type: "checkbox", name, checked: !!on }), t(key)),
+    expirySel = el(
+      "select",
+      { name: "expiry" },
+      el("option", { value: "" }, t("prefExpiryNone")),
+      ...TTL_CHOICES.map(([value, key]) => el("option", { value, selected: p.expiry === value }, t(key))),
+    ),
+    usesInput = el("input", { type: "number", name: "uses", min: 1, max: settings.config.maxUses, value: p.uses || "" }),
+    status = el("p", { class: "status", role: "status" }),
+    form = el(
+      "form",
+      { class: "card fields narrow" },
+      chk("notifyOpened", "prefNotifyOpened", p.notifyOpened),
+      chk("digest", "prefDigest", p.digest),
+      chk("notifyReuse", "prefNotifyReuse", p.notifyReuse),
+      field("prefExpiry", expirySel),
+      field("prefUses", usesInput),
+      el("small", {}, t("prefUsesHint")),
+      el("button", { type: "submit", class: "primary" }, t("settingsSave")),
+      status,
+    );
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    form.querySelectorAll(".error").forEach((n) => n.remove());
+    const body = {
+      notifyOpened: form.elements.notifyOpened.checked,
+      digest: form.elements.digest.checked,
+      notifyReuse: form.elements.notifyReuse.checked,
+      expiry: expirySel.value ? +expirySel.value : null,
+      uses: usesInput.value ? +usesInput.value : null,
+    };
+    try {
+      status.textContent = t("busy");
+      await request("/api/employee/profile", body, "PUT");
+      identity.prefs = { ...identity.prefs, ...body };
+      status.textContent = "";
+      toast("prefsSaved");
+    } catch (err) {
+      status.textContent = "";
+      failure(err, form);
+    }
+  });
+  app.append(form);
+}
 async function home() {
   if (!(await auth())) return signin();
+  if (QUERY.get("prefs")) return prefsPanel();
   if (OUTLOOK && ["s", "d"].includes(QUERY.get("mode"))) return editor(QUERY.get("mode") === "d");
   app.replaceChildren(
     el(
@@ -442,6 +504,36 @@ async function showTimeline(path, host) {
         "div",
         { class: "card timeline" },
         el("div", { class: "section-title" }, el("h3", {}, t("timeline")), close),
+        r.recipients?.length
+          ? el(
+              "div",
+              {},
+              el("h4", {}, t("recipientsTitle")),
+              dataTable(
+                [t("recipient"), t("status"), ""],
+                r.recipients.map((x) => [
+                  x.email,
+                  t("rcpt_" + x.state),
+                  x.state === "waiting"
+                    ? button(
+                        "revokeRecipient",
+                        async () => {
+                          if (!confirm(t("confirmRevokeRecipient"))) return;
+                          try {
+                            await request(path.replace(/timeline$/, "recipients/revoke"), { email: x.email });
+                            toast("recipientRevokedOk");
+                            await showTimeline(path, host);
+                          } catch (e) {
+                            failure(e, host);
+                          }
+                        },
+                        "danger",
+                      )
+                    : "",
+                ]),
+              ),
+            )
+          : "",
         r.items.length
           ? dataTable(
               [t("created"), t("event"), ...(r.items.some((e) => e.recipient) ? [t("recipient")] : []), t("size")],
@@ -572,6 +664,7 @@ async function myLinks() {
             el(
               "td",
               { "data-label": t("created") },
+              row.label ? el("strong", {}, row.label + " · ") : null,
               t(row.kind === "secret" ? "send" : "deposit"),
               el("small", {}, " · " + when(row.created)),
             ),
@@ -669,6 +762,22 @@ async function admin() {
       ),
       kpi(t("storageLabel"), (ov.storage.usedPercent ?? "?") + " %"),
       kpi(t("ev_link_created") + " (24 h)", ov.events24h.link_created || 0),
+    ),
+  );
+  const ad = ov.adoption || {};
+  wide.append(
+    el(
+      "div",
+      { class: "card" },
+      el("h3", {}, t("adoptionTitle")),
+      el(
+        "div",
+        { class: "kpis" },
+        kpi(t("adoptUsers"), ad.activeUsers ?? 0),
+        kpi(t("adoptCreated"), ad.created ?? 0),
+        kpi(t("adoptOpened"), ad.openedPct == null ? "—" : ad.openedPct + " %"),
+        kpi(t("adoptDelay"), ad.medianHours == null ? "—" : ad.medianHours + " h"),
+      ),
     ),
   );
   const hl = ov.health || {},
@@ -1058,6 +1167,56 @@ function settingsPanel(data) {
   });
   const accent = el("input", { type: "color", name: "accent", value: v.accent }),
     status = el("p", { class: "status", role: "status" });
+  const siemMode = el(
+      "select",
+      { name: "siemMode" },
+      ...[
+        ["off", "siemOff"],
+        ["webhook", "siemWebhook"],
+        ["syslog-udp", "siemSyslogUdp"],
+        ["syslog-tcp", "siemSyslogTcp"],
+      ].map(([value, key]) => el("option", { value, selected: v.siemMode === value }, t(key))),
+    ),
+    siemTarget = el("input", {
+      type: "text",
+      name: "siemTarget",
+      maxLength: 300,
+      value: v.siemTarget,
+      autocomplete: "off",
+      spellcheck: false,
+    }),
+    siemSecret = el("input", {
+      type: "password",
+      name: "siemSecret",
+      maxLength: 200,
+      autocomplete: "new-password",
+      placeholder: v.siemSecret ? "••••••••" : "",
+    }),
+    siemClear = el("input", { type: "checkbox", name: "siemSecretClear" }),
+    siemTest = button("siemTest", async () => {
+      form.querySelectorAll(".error").forEach((n) => n.remove());
+      status.textContent = t("busy");
+      try {
+        await request("/api/employee/admin/siem/test", {});
+        status.textContent = "✓ " + t("siemTestOk");
+      } catch (err) {
+        status.textContent = "";
+        failure(err, form);
+      }
+    });
+  const domMode = el(
+      "select",
+      { name: "mailDomainMode" },
+      ...[
+        ["off", "mailDomainOff"],
+        ["allow", "mailDomainAllow"],
+        ["deny", "mailDomainDeny"],
+      ].map(([value, key]) => el("option", { value, selected: v.mailDomainMode === value }, t(key))),
+    ),
+    domList = el("textarea", { name: "mailDomains", rows: 3, maxLength: 4000, spellcheck: false }),
+    signature = el("textarea", { name: "mailSignature", rows: 2, maxLength: 300 });
+  domList.value = v.mailDomains || "";
+  signature.value = v.mailSignature || "";
   form.append(
     el("h3", {}, t("settingsBranding")),
     txt("appName", "settingsAppName", 40),
@@ -1089,6 +1248,17 @@ function settingsPanel(data) {
     chk("zip", "settingsZip"),
     chk("folders", "settingsFolders"),
     chk("readOnly", "settingsReadOnly"),
+    el("h3", {}, t("settingsMessages")),
+    field("mailDomainMode", domMode),
+    field("mailDomains", domList),
+    field("mailSignature", signature),
+    el("h3", {}, t("settingsSiem")),
+    el("small", {}, t("siemHelp")),
+    field("siemMode", siemMode),
+    field("siemTarget", siemTarget),
+    field("siemSecret", siemSecret),
+    v.siemSecret ? el("label", { class: "check" }, siemClear, t("siemSecretClear")) : "",
+    siemTest,
     el("button", { type: "submit", class: "primary" }, t("settingsSave")),
     status,
   );
@@ -1102,6 +1272,13 @@ function settingsPanel(data) {
     body.zip = form.elements.zip.checked;
     body.folders = form.elements.folders.checked;
     body.readOnly = form.elements.readOnly.checked;
+    body.mailDomainMode = domMode.value;
+    body.mailDomains = domList.value;
+    body.mailSignature = signature.value.trim();
+    body.siemMode = siemMode.value;
+    body.siemTarget = siemTarget.value.trim();
+    if (siemSecret.value) body.siemSecret = siemSecret.value;
+    if (siemClear.checked) body.siemSecretClear = true;
     if (logo !== undefined) body.logo = logo;
     try {
       status.textContent = t("busy");
@@ -1817,7 +1994,7 @@ async function retrieve(token, key, form) {
             t("extCopyText"),
           ),
         ),
-        el("pre", { class: "output-text" }, String(manifest.text)),
+        linkified(String(manifest.text)),
       ),
     );
   const previews = el("div", { class: "previews" });
@@ -1972,25 +2149,25 @@ async function pushPayload(
   await request("/api/public/uploads/" + u.uploadToken + "/complete", {}, "POST", signal);
   return u.id;
 }
+const TTL_CHOICES = [
+  [300, "minutes"],
+  [3600, "hour"],
+  [86400, "day"],
+  [259200, "days3"],
+  [604800, "week"],
+  [1209600, "days14"],
+  [2592000, "days30"],
+];
 function expiry() {
   const select = el(
     "select",
     {},
-    ...[
-      [300, "minutes"],
-      [3600, "hour"],
-      [86400, "day"],
-      [259200, "days3"],
-      [604800, "week"],
-      [1209600, "days14"],
-      [2592000, "days30"],
-    ].map(([value, key]) =>
-      el("option", { value, selected: value === 86400 }, t(key)),
-    ),
+    ...TTL_CHOICES.map(([value, key]) => el("option", { value, selected: value === 86400 }, t(key))),
   );
   try {
-    const last = localStorage.getItem("ss-expiry");
-    if (last && [...select.options].some((o) => o.value === last)) select.value = last;
+    const fixed = identity?.prefs?.expiry,
+      want = fixed ? String(fixed) : localStorage.getItem("ss-expiry");
+    if (want && [...select.options].some((o) => o.value === want)) select.value = want;
   } catch {}
   select.addEventListener("change", () => {
     try {
@@ -2004,7 +2181,7 @@ function uses() {
     type: "number",
     min: 1,
     max: settings.config.maxUses,
-    value: 1,
+    value: identity?.prefs?.uses || 1,
     required: true,
   });
 }
@@ -2040,6 +2217,8 @@ function editor(deposit) {
     pw = passwordFields(),
     expires = expiry(),
     count = uses(),
+    labelInput = el("input", { maxLength: 60 }),
+    allowReply = el("input", { type: "checkbox" }),
     status = el("p", { class: "status", role: "status" }),
     progress = el("progress", { max: 100, value: 0, hidden: true }),
     mailTo = recipients(t("emailTo"), "nom@exemple.com, …"),
@@ -2054,7 +2233,7 @@ function editor(deposit) {
     });
   let ctl = null,
     rs = null,
-    usesTouched = false;
+    usesTouched = !!identity?.prefs?.uses;
   if (OUTLOOK) {
     // The recipients are already in the message: one opening each, no address entry here.
     const n = parseInt(QUERY.get("n") || "0", 10) || 0;
@@ -2143,6 +2322,7 @@ function editor(deposit) {
     );
   } else form.append(field("text", text), el("p", { class: "hint" }, t("textHint")), files.node);
   form.append(
+    field("linkLabel", labelInput),
     pw.node,
     el(
       "div",
@@ -2150,6 +2330,7 @@ function editor(deposit) {
       field("expires", expires),
       field("uses", count),
     ),
+    deposit || OUTLOOK ? "" : el("label", { class: "check" }, allowReply, t("allowReply")),
     form.dataset.noRcpt ? el("p", { class: "hint" }, t("outlookNoRcpt")) : "",
     OUTLOOK
       ? ""
@@ -2211,6 +2392,7 @@ function editor(deposit) {
           title: title.value,
           instructions: instructions.value,
           recoveryToken,
+          label: labelInput.value.trim(),
         });
         ownedKey = pair.privateKey;
         try {
@@ -2240,6 +2422,28 @@ function editor(deposit) {
               salt,
               pw.enabled.checked ? pw.input.value : "",
             );
+          // Optional reply: a one-use deposit link is created and added, inside the encrypted message.
+          let replyLine = "";
+          if (allowReply.checked) {
+            const pair = await C.depositKeys(),
+              recoveryToken = C.url64(C.random(32)),
+              replyToken = C.url64(C.random(32));
+            await request("/api/employee/links", {
+              token: replyToken,
+              kind: "deposit",
+              lang: locale,
+              expiresIn: +expires.value,
+              limit: 1,
+              crypto: { v: 1, salt: C.b64(C.random(16)), password: false, publicKey: pair.publicKey },
+              title: t("replyTitle"),
+              instructions: "",
+              recoveryToken,
+            });
+            try {
+              localStorage.setItem("ss-rk:" + recoveryToken, JSON.stringify({ k: pair.privateKey, t: Date.now() }));
+            } catch {}
+            replyLine = t("replyLine") + " " + location.origin + "/d/" + replyToken;
+          }
           const created = await request("/api/employee/links", {
             token,
             kind: "secret",
@@ -2248,6 +2452,7 @@ function editor(deposit) {
             limit: +count.value,
             crypto,
             proof,
+            label: labelInput.value.trim(),
           });
           rs = {
             token,
@@ -2258,7 +2463,7 @@ function editor(deposit) {
             limit: +count.value,
             password: pw.enabled.checked,
             files: await files.pack(),
-            text: text.value,
+            text: replyLine ? [text.value.trim(), replyLine].filter(Boolean).join("\n\n") : text.value,
           };
           // Without a password the key can be kept for this tab only, so a reload can resume the upload.
           if (!pw.enabled.checked && !OUTLOOK)

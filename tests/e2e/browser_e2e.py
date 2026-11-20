@@ -133,7 +133,7 @@ try:
         owner.js("document.querySelector('.account-btn').click()")
         owner.js("H.waitFor(()=>!document.querySelector('.menu').hidden)")
         items = owner.js("[...document.querySelectorAll('.menu .menu-item')].map(a=>a.textContent.trim()+'|'+a.getAttribute('href'))")
-        assert items == ["Mes liens|/app", "Administration|/admin", "Se déconnecter|/signout"], items
+        assert items == ["Mes liens|/app", "Préférences|/app?prefs=1", "Administration|/admin", "Se déconnecter|/signout"], items
         owner.shot("home.png")
         assert owner.js("document.querySelector('.menu .role').textContent") == "Administrateur"
         assert owner.js("document.querySelector('.menu-head strong').textContent") == "alice@example.test"
@@ -440,7 +440,7 @@ try:
         plain.js("H.waitFor(()=>document.querySelector('.account-btn'))")
         plain.js("document.querySelector('.account-btn').click()")
         items = plain.js("[...document.querySelectorAll('.menu .menu-item')].map(a=>a.getAttribute('href'))")
-        assert items == ["/app", "/signout"], items
+        assert items == ["/app", "/app?prefs=1", "/signout"], items
         assert plain.js("document.querySelector('.menu .role').textContent") == "Utilisateur"
         assert plain.js("(async()=>(await fetch('/api/employee/admin/overview')).status)()") == 403
         assert plain.js("(async()=>(await fetch('/api/employee/admin/settings')).status)()") == 403

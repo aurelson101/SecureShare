@@ -46,9 +46,13 @@ use function SecureShare\{
     adminEventsCsv,
     adminUsers,
     linkTimeline,
+    linkRecipients,
+    reuseAttempt,
+    revokeRecipient,
     profileGet,
     profilePut,
     adminSettingsPut,
+    adminSiemTest,
     branding,
     settings,
     tx,
@@ -105,6 +109,7 @@ try {
             "email" => $a["email"],
             "admin" => $a["admin"],
             "lang" => profileGet($a)["lang"],
+            "prefs" => profileGet($a),
             "blocked" => userBlocked($a["id"]),
         ]);
     }
@@ -138,6 +143,9 @@ try {
                 adminSettingsPut($a, body(400000));
                 respond(["saved" => true]);
             }
+        }
+        if ($p === "/api/employee/admin/siem/test" && $method === "POST") {
+            respond(adminSiemTest($a));
         }
         if ($p === "/api/employee/admin/events" && $method === "GET") {
             respond(
@@ -236,7 +244,14 @@ try {
         preg_match('~^/api/employee/links/([a-f0-9]{32})/timeline$~D', $p, $m) &&
         $method === "GET"
     ) {
-        respond(["items" => linkTimeline($m[1], $a)]);
+        respond(["items" => linkTimeline($m[1], $a), "recipients" => linkRecipients($m[1], $a)]);
+    }
+    if (
+        preg_match('~^/api/employee/links/([a-f0-9]{32})/recipients/revoke$~D', $p, $m) &&
+        $method === "POST"
+    ) {
+        revokeRecipient($m[1], $a, body(1000));
+        respond(["revoked" => true]);
     }
     if (
         preg_match('~^/api/employee/links/([a-f0-9]{32})/recovery$~D', $p, $m) &&
@@ -256,7 +271,7 @@ try {
         if ($method === "GET") {
             $page = max(1, min(100000, (int) ($_GET["page"] ?? 1)));
             $rows = sql(
-                "SELECT id,kind,status,created,expires,max_uses,used,(kind='deposit' AND used>=max_uses) AS received FROM links WHERE owner=? AND status IN ('ACTIVE','UPLOADING') AND expires>? ORDER BY created DESC,id DESC LIMIT 21 OFFSET ?",
+                "SELECT id,kind,status,created,expires,max_uses,used,label,(kind='deposit' AND used>=max_uses) AS received FROM links WHERE owner=? AND status IN ('ACTIVE','UPLOADING') AND expires>? ORDER BY created DESC,id DESC LIMIT 21 OFFSET ?",
                 [$a["id"], time(), ($page - 1) * 20],
             )->fetchAll();
             $hasNext = count($rows) > 20;
@@ -292,6 +307,8 @@ try {
         $l = link($m[2], $m[1] === "employee", $m[1] === "public");
         if ($m[1] === "employee") {
             owner($l, $a);
+        } else {
+            reuseAttempt($l);
         }
         available($l);
         check(($l["tok_used"] ?? 0) < 1, 410, "unavailable");

@@ -22,6 +22,7 @@ Everything is encrypted **in the browser** before it leaves the device: the serv
 - **Send the link by e-mail from the interface** (up to 5 recipients, personal message, FR/EN/ES/SK template, "send me a copy", automatic reminder after 24 h if the link was not opened). No mail client is opened. **Each recipient receives a personal one-time link**, so with 4 recipients all 4 can read and nobody can use up the others' openings.
 - **Customer deposit links**: external people upload files to you, encrypted to your key.
 - QR code, link history (active links only), extend/revoke, e-mail notifications (deposit received, content opened, expiry soon, link locked).
+- Sender controls: see each invited mailbox (not opened / opened) and **revoke one mailbox's link** without touching the others, private link names, an optional **reply** link added inside the encrypted message, and per-user **preferences** (notifications, weekly-summary opt-out, default validity).
 - Interface and e-mails in **French, English, Spanish and Slovak**; the language is stored on the user's profile. Dark mode, installable PWA, responsive from phone to 4K.
 - Optional **Outlook add-in** that inserts a secure link in a message ([docs](docs/outlook-addin.md)).
 
@@ -29,6 +30,7 @@ Everything is encrypted **in the browser** before it leaves the device: the serv
 - Role from an Entra group (the admin entry is hidden from everybody else and the API refuses non-admins).
 - Console with responsive menu: overview with 14-day chart and health, users (volume, **block / unblock / delete data**), all links with per-link history, audit trail, settings.
 - Settings: application name, logo (PNG/JPEG/WebP/**SVG**, sanitised), accent colour, file/folder/link limits, ZIP & folder switches, per-user storage quota, retention, **read-only mode**, "revoke everything" emergency button.
+- **SIEM export** (HTTPS webhook or RFC 5424 syslog, managed from the console, secret stored encrypted), recipient **domain allow/deny list**, invitation e-mail signature and 30-day **adoption figures**.
 - **Tamper-evident audit trail** (HMAC hash chain, verified daily and on demand), anomaly alerts, certificate/disk/worker alerts, weekly activity report by e-mail.
 - Verified SQLite backups (3 kept), restore into a fresh directory, **APP_KEY rotation script**.
 

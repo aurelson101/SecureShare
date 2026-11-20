@@ -17,6 +17,7 @@ function link(string $token, bool $recovery = false, bool $personal = false): ar
         )->fetch();
     }
     check((bool) $v, 404, "not_found");
+    check((int) ($v["tok_used"] ?? 0) !== 2, 410, "unavailable");
     return $v;
 }
 function available(array $l): void
@@ -105,7 +106,7 @@ function create(array $b, array $a): array
     $uses = $b["limit"] ?? 1;
     check(
         is_int($ttl) &&
-            in_array($ttl, [300, 3600, 86400, 259200, 604800, 1209600, 2592000], true) &&
+            in_array($ttl, TTLS, true) &&
             is_int($uses) &&
             $uses >= 1 &&
             $uses <= config()["maxUses"],
@@ -125,6 +126,8 @@ function create(array $b, array $a): array
     $title = (string) ($b["title"] ?? "");
     $instructions = (string) ($b["instructions"] ?? "");
     check(strlen($title) <= 160 && strlen($instructions) <= 2000);
+    $label = trim((string) ($b["label"] ?? ""));
+    check(mb_strlen($label) <= 60 && !preg_match('/[\x00-\x1f<>]/u', $label));
     $lang = normLang($b["lang"] ?? "");
     return tx(function () use (
         $lang,
@@ -137,6 +140,7 @@ function create(array $b, array $a): array
         $recovery,
         $title,
         $instructions,
+        $label,
         $a,
     ) {
         check(
@@ -149,7 +153,7 @@ function create(array $b, array $a): array
         );
         $id = id();
         sql(
-            "INSERT INTO links(id,token_hash,recovery_hash,owner,email,kind,status,created,expires,max_uses,title,instructions,password_hash,crypto,lang) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO links(id,token_hash,recovery_hash,owner,email,kind,status,created,expires,max_uses,title,instructions,password_hash,crypto,lang,label) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [
                 $id,
                 hashToken($t),
@@ -172,6 +176,7 @@ function create(array $b, array $a): array
                     : null,
                 json_encode($c, JSON_THROW_ON_ERROR),
                 $lang,
+                $label,
             ],
         );
         if ($kind === "deposit") {
@@ -603,6 +608,29 @@ function adminOverview(array $a): array
             }
             return $out;
         })(),
+        "adoption" => (function () {
+            $since = time() - 30 * 86400;
+            $users = (int) sql("SELECT COUNT(DISTINCT email) FROM events WHERE event='link_created' AND at>? AND email<>''", [$since])->fetchColumn();
+            $rows = sql(
+                "SELECT c.at AS created,(SELECT MIN(a.at) FROM events a WHERE a.link_id=c.link_id AND a.event IN ('retrieval_authorized','deposit_complete')) AS first FROM events c WHERE c.event='link_created' AND c.at>?",
+                [$since],
+            )->fetchAll();
+            $delays = [];
+            foreach ($rows as $r) {
+                if ($r["first"] !== null) {
+                    $delays[] = max(0, (int) $r["first"] - (int) $r["created"]);
+                }
+            }
+            sort($delays);
+            $n = count($delays);
+            $median = $n ? ($n % 2 ? $delays[intdiv($n, 2)] : ($delays[$n / 2 - 1] + $delays[$n / 2]) / 2) : null;
+            return [
+                "activeUsers" => $users,
+                "created" => count($rows),
+                "openedPct" => count($rows) ? (int) round(100 * $n / count($rows)) : null,
+                "medianHours" => $median === null ? null : round($median / 3600, 1),
+            ];
+        })(),
         "storage" => [
             "usedPercent" => $total ? round((1 - $free / $total) * 100, 1) : null,
             "freeBytes" => (int) $free,
@@ -836,6 +864,23 @@ function adminUserPurge(string $owner): int
         return count($ids);
     });
 }
+// Administrator policy on the domains that invitations may be sent to (allow list or deny list).
+function mailDomainCheck(array $addresses): void
+{
+    $s = settings();
+    if ($s["mailDomainMode"] === "off") {
+        return;
+    }
+    $list = array_values(array_filter(explode("\n", (string) $s["mailDomains"])));
+    foreach ($addresses as $x) {
+        $domain = substr((string) strrchr($x, "@"), 1);
+        $hit = false;
+        foreach ($list as $d) {
+            $hit = $hit || $domain === $d || str_ends_with($domain, "." . $d);
+        }
+        check($s["mailDomainMode"] === "allow" ? $hit : !$hit, 403, "domain_not_allowed");
+    }
+}
 function sendLinkMail(array $a, array $b): int
 {
     check(!settings()["readOnly"], 503, "maintenance");
@@ -845,6 +890,7 @@ function sendLinkMail(array $a, array $b): int
     foreach ($to as $x) {
         check(strlen($x) <= 254 && filter_var($x, FILTER_VALIDATE_EMAIL) !== false);
     }
+    mailDomainCheck($to);
     $remind = ($b["remind"] ?? false) === true;
     $self = strtolower($a["email"]);
     $copy = ($b["copy"] ?? false) === true;
@@ -924,6 +970,35 @@ function linkTimeline(string $id, ?array $a): array
         [$id],
     )->fetchAll();
 }
+// Personal links minted for each invited mailbox, as the owner sees them (state: waiting, opened, revoked).
+function linkRecipients(string $id, array $a): array
+{
+    $l = sql("SELECT * FROM links WHERE id=?", [$id])->fetch();
+    check((bool) $l, 404, "not_found");
+    owner($l, $a);
+    return array_map(
+        fn($r) => ["email" => $r["email"], "state" => [0 => "waiting", 1 => "opened", 2 => "revoked"][(int) $r["used"]] ?? "opened"],
+        sql("SELECT email,used FROM link_tokens WHERE link_id=? AND email<>'' ORDER BY rowid", [$id])->fetchAll(),
+    );
+}
+// Stops the personal link of one mailbox that has not opened it yet; the other recipients are not affected.
+function revokeRecipient(string $id, array $a, array $b): void
+{
+    $email = is_string($b["email"] ?? null) ? strtolower(trim($b["email"])) : "";
+    check($email !== "" && strlen($email) <= 254);
+    tx(function () use ($id, $a, $email) {
+        $l = sql("SELECT * FROM links WHERE id=?", [$id])->fetch();
+        check((bool) $l, 404, "not_found");
+        owner($l, $a);
+        available($l);
+        check(
+            sql("UPDATE link_tokens SET used=2 WHERE link_id=? AND email=? AND used=0", [$id, $email])->rowCount() >= 1,
+            404,
+            "not_found",
+        );
+        event("recipient_revoked", $l + ["recipient" => $email]);
+    });
+}
 function adminRevoke(string $id, array $a): void
 {
     tx(function () use ($id, $a) {
@@ -994,9 +1069,10 @@ function adminSettingsGet(): array
 {
     $s = settings(true);
     $s["logo"] = $s["logo"] !== "";
+    $s["siemSecret"] = $s["siemSecret"] !== "";
     return [
         "values" => $s,
-        "defaults" => array_diff_key(settingDefaults(), ["logo" => 1]),
+        "defaults" => array_diff_key(settingDefaults(), ["logo" => 1, "siemSecret" => 1]),
         "bounds" => settingBounds(),
     ];
 }
@@ -1041,31 +1117,140 @@ function adminSettingsPut(array $a, array $b): void
         }
         $clean["logo"] = $b["logo"];
     }
+    if (array_key_exists("mailDomainMode", $b)) {
+        check(in_array($b["mailDomainMode"], ["off", "allow", "deny"], true));
+        $clean["mailDomainMode"] = $b["mailDomainMode"];
+    }
+    if (array_key_exists("mailDomains", $b)) {
+        check(is_string($b["mailDomains"]) && strlen($b["mailDomains"]) <= 4000);
+        $domains = array_values(array_unique(array_filter(preg_split('/[\s,;]+/', strtolower($b["mailDomains"])))));
+        check(count($domains) <= 100);
+        foreach ($domains as $d) {
+            check(preg_match('/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$/D', $d) === 1);
+        }
+        $clean["mailDomains"] = implode("\n", $domains);
+    }
+    if (array_intersect_key($clean, ["mailDomainMode" => 1, "mailDomains" => 1])) {
+        $effective = array_replace(settings(true), $clean);
+        check($effective["mailDomainMode"] === "off" || $effective["mailDomains"] !== "");
+    }
+    if (array_key_exists("mailSignature", $b)) {
+        check(is_string($b["mailSignature"]) && mb_strlen($b["mailSignature"]) <= 300 && !preg_match('/[\x00-\x09\x0b-\x1f<>]/u', $b["mailSignature"]));
+        $clean["mailSignature"] = trim($b["mailSignature"]);
+    }
+    if (array_key_exists("siemMode", $b)) {
+        check(in_array($b["siemMode"], ["off", "webhook", "syslog-udp", "syslog-tcp"], true));
+        $clean["siemMode"] = $b["siemMode"];
+    }
+    if (array_key_exists("siemTarget", $b)) {
+        check(is_string($b["siemTarget"]) && strlen($b["siemTarget"]) <= 300 && !preg_match('/[\x00-\x20<>"]/', trim($b["siemTarget"])));
+        $clean["siemTarget"] = trim($b["siemTarget"]);
+    }
+    if (isset($b["siemSecret"]) && $b["siemSecret"] !== "") {
+        check(is_string($b["siemSecret"]) && strlen($b["siemSecret"]) <= 200 && !preg_match('/[\x00-\x1f\x7f]/', $b["siemSecret"]));
+        $clean["siemSecret"] = sealBox($b["siemSecret"]);
+    }
+    if (($b["siemSecretClear"] ?? false) === true) {
+        $clean["siemSecret"] = "";
+    }
+    if (array_intersect_key($clean, ["siemMode" => 1, "siemTarget" => 1])) {
+        require_once __DIR__ . "/Jobs.php";
+        $effective = array_replace(settings(true), $clean);
+        siemValidate((string) $effective["siemMode"], (string) $effective["siemTarget"]);
+    }
     tx(function () use ($a, $clean) {
         $raw = sql("SELECT value FROM settings WHERE key='app'")->fetchColumn();
         $stored = $raw ? json_decode((string) $raw, true) : [];
-        $merged = array_replace(is_array($stored) ? $stored : [], $clean);
+        $stored = is_array($stored) ? $stored : [];
+        $merged = array_replace($stored, $clean);
         sql(
             "INSERT INTO settings(key,value,updated) VALUES('app',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated=excluded.updated",
             [json_encode($merged, JSON_THROW_ON_ERROR), time()],
         );
+        // Turning the export on starts from now: the existing history is not replayed to the SIEM.
+        if (($merged["siemMode"] ?? "off") !== "off" && ($stored["siemMode"] ?? "off") === "off") {
+            sql(
+                "INSERT INTO settings(key,value,updated) VALUES('siem:cursor',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated=excluded.updated",
+                [(string) (int) sql("SELECT COALESCE(MAX(rowid),0) FROM events")->fetchColumn(), time()],
+            );
+            sql("DELETE FROM settings WHERE key='siem:state'");
+        }
         event("admin_settings", ["id" => null, "email" => $a["email"]]);
     });
     settings(true);
 }
+// Sends the pending audit events to the SIEM now (including this test entry) and reports failure.
+function adminSiemTest(array $a): array
+{
+    require_once __DIR__ . "/Jobs.php";
+    check(settings(true)["siemMode"] !== "off");
+    tx(fn() => event("admin_siem_test", ["id" => null, "email" => $a["email"]]));
+    return siemFlush(true);
+}
+// Per-user preferences: language, which e-mails they want, and the defaults of the link editor.
+function profilePrefs(string $owner): array
+{
+    $raw = sql("SELECT value FROM settings WHERE key=?", ["profile:" . $owner])->fetchColumn();
+    $p = $raw ? json_decode((string) $raw, true) : [];
+    $p = is_array($p) ? $p : [];
+    return [
+        "lang" => in_array($p["lang"] ?? "", LANGS, true) ? $p["lang"] : null,
+        "notifyOpened" => ($p["notifyOpened"] ?? true) !== false,
+        "digest" => ($p["digest"] ?? true) !== false,
+        "notifyReuse" => ($p["notifyReuse"] ?? false) === true,
+        "expiry" => in_array($p["expiry"] ?? null, TTLS, true) ? $p["expiry"] : null,
+        "uses" => is_int($p["uses"] ?? null) && $p["uses"] >= 1 ? min($p["uses"], (int) settings()["maxUses"]) : null,
+    ];
+}
+function notifyWanted(string $event, string $owner): bool
+{
+    $p = profilePrefs($owner);
+    return match ($event) {
+        "retrieval_client_ack" => $p["notifyOpened"],
+        "reuse_attempt" => $p["notifyReuse"],
+        default => true,
+    };
+}
 function profileGet(array $a): array
 {
-    $raw = sql("SELECT value FROM settings WHERE key=?", [
-        "profile:" . $a["id"],
-    ])->fetchColumn();
-    $p = $raw ? json_decode((string) $raw, true) : [];
-    return ["lang" => in_array($p["lang"] ?? "", LANGS, true) ? $p["lang"] : null];
+    return profilePrefs($a["id"]);
 }
 function profilePut(array $a, array $b): void
 {
-    check(in_array($b["lang"] ?? "", LANGS, true));
+    $new = profilePrefs($a["id"]);
+    if (array_key_exists("lang", $b)) {
+        check(in_array($b["lang"], LANGS, true));
+        $new["lang"] = $b["lang"];
+    }
+    foreach (["notifyOpened", "digest", "notifyReuse"] as $k) {
+        if (array_key_exists($k, $b)) {
+            check(is_bool($b[$k]));
+            $new[$k] = $b[$k];
+        }
+    }
+    if (array_key_exists("expiry", $b)) {
+        check($b["expiry"] === null || in_array($b["expiry"], TTLS, true));
+        $new["expiry"] = $b["expiry"];
+    }
+    if (array_key_exists("uses", $b)) {
+        check($b["uses"] === null || (is_int($b["uses"]) && $b["uses"] >= 1 && $b["uses"] <= (int) settings()["maxUses"]));
+        $new["uses"] = $b["uses"];
+    }
+    check(array_key_exists("lang", $b) || count(array_intersect_key($b, $new)) > 0);
     sql(
         "INSERT INTO settings(key,value,updated) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated=excluded.updated",
-        ["profile:" . $a["id"], json_encode(["lang" => $b["lang"]]), time()],
+        ["profile:" . $a["id"], json_encode($new), time()],
     );
+}
+// A used link opened again (forwarded link?): recorded at most once a day per link, the owner may be told.
+function reuseAttempt(array $l): void
+{
+    // A fully used link (even once its payload is purged) or a personal link already opened.
+    if ($l["kind"] !== "secret" || !((int) $l["used"] >= (int) $l["max_uses"] || (int) ($l["tok_used"] ?? 0) === 1)) {
+        return;
+    }
+    if (sql("SELECT 1 FROM events WHERE event='reuse_attempt' AND link_id=? AND at>?", [$l["id"], time() - 86400])->fetchColumn()) {
+        return;
+    }
+    tx(fn() => event("reuse_attempt", $l));
 }

@@ -72,7 +72,7 @@ function cleanup(): array
             "UPDATE links SET status='CONSUMED' WHERE kind='deposit' AND status='ACTIVE' AND used>=max_uses AND NOT EXISTS(SELECT 1 FROM uploads u WHERE u.link_id=links.id AND u.state<>'DELETED')",
         );
         sql(
-            "UPDATE links SET status='DELETED',crypto='{}',password_hash=NULL,instructions='',title='',recovery_hash=NULL,deleted=? WHERE status IN ('EXPIRED','REVOKED','CONSUMED','PENDING_DELETE') AND NOT EXISTS(SELECT 1 FROM uploads u WHERE u.link_id=links.id AND u.state<>'DELETED')",
+            "UPDATE links SET status='DELETED',crypto='{}',password_hash=NULL,instructions='',title='',label='',recovery_hash=NULL,deleted=? WHERE status IN ('EXPIRED','REVOKED','CONSUMED','PENDING_DELETE') AND NOT EXISTS(SELECT 1 FROM uploads u WHERE u.link_id=links.id AND u.state<>'DELETED')",
             [$now],
         );
         sql("DELETE FROM link_tokens WHERE link_id IN (SELECT id FROM links WHERE status='DELETED')");
@@ -302,6 +302,9 @@ function eventLabel(string $event): string
         "admin_user_blocked" => "User blocked by admin",
         "admin_user_unblocked" => "User unblocked by admin",
         "admin_user_deleted" => "User data deleted by admin",
+        "admin_siem_test" => "SIEM test sent",
+        "recipient_revoked" => "Recipient link revoked",
+        "reuse_attempt" => "A used link was opened again",
     ][$event] ?? $event;
 }
 function report(\DateTimeImmutable $start, \DateTimeImmutable $end): array
@@ -1040,6 +1043,11 @@ function linkInvitationMail(array $l, string $sender, string $message, string $l
     if ($protected) {
         $lines[] = $T["password"];
     }
+    foreach (preg_split('/\R/', (string) settings()["mailSignature"]) ?: [] as $sig) {
+        if (trim($sig) !== "") {
+            $lines[] = trim($sig);
+        }
+    }
     return [
         "[" . settings()["mailFromName"] . "] " . sprintf($subject, $sender),
         mailLayout($title, $lines, [[$button, $path, true]], $T["note"], $lang),
@@ -1067,6 +1075,12 @@ function notificationMail(string $event, string $lang, ?string $deepPath = null,
             "en" => ["You received files", "Files received", "Someone sent you files or a message. Click the button to get them.", "Get my files"],
             "es" => ["Ha recibido archivos", "Archivos recibidos", "Alguien le ha enviado archivos o un mensaje. Pulse el botón para recuperarlos.", "Recuperar mis archivos"],
             "sk" => ["Dostali ste súbory", "Súbory prijaté", "Niekto vám poslal súbory alebo správu. Kliknutím na tlačidlo ich získate.", "Získať moje súbory"],
+        ],
+        "reuse_attempt" => [
+            "fr" => ["Un lien déjà utilisé a été rouvert", "Lien déjà utilisé rouvert", "Quelqu’un a ouvert un de vos liens qui avait déjà été utilisé. Si ce n’est pas le destinataire, le lien a peut-être été transmis : vous pouvez le supprimer.", "Voir mes liens"],
+            "en" => ["A used link was opened again", "Used link opened again", "Someone opened one of your links that had already been used. If it was not the recipient, the link may have been forwarded: you can delete it.", "See my links"],
+            "es" => ["Se ha vuelto a abrir un enlace ya usado", "Enlace usado abierto de nuevo", "Alguien abrió uno de sus enlaces que ya se había usado. Si no era el destinatario, es posible que el enlace se haya reenviado: puede eliminarlo.", "Ver mis enlaces"],
+            "sk" => ["Už použitý odkaz bol znova otvorený", "Použitý odkaz znova otvorený", "Niekto otvoril jeden z vašich odkazov, ktorý už bol použitý. Ak to nebol príjemca, odkaz mohol byť preposlaný: môžete ho zmazať.", "Zobraziť moje odkazy"],
         ],
         "retrieval_client_ack" => [
             "fr" => ["Votre message a été ouvert", "Message ouvert", "Le destinataire vient d’ouvrir ce que vous lui avez envoyé.", "Voir mes liens"],
@@ -1106,9 +1120,13 @@ function notificationMail(string $event, string $lang, ?string $deepPath = null,
 }
 function sendEventNotifications(): void
 {
-    $rows = sql("SELECT j.name,e.event,e.email,e.link_id AS link,COALESCE(l.lang,'fr') AS lang FROM jobs j JOIN events e ON j.name='notification:' || e.id LEFT JOIN links l ON l.id=e.link_id WHERE (j.state IN ('QUEUED','RETRY') OR (j.state='RUNNING' AND j.updated<?)) AND j.next_attempt<=? ORDER BY j.updated LIMIT 5", [time() - 600, time()])->fetchAll();
+    $rows = sql("SELECT j.name,e.event,e.email,e.link_id AS link,COALESCE(l.lang,'fr') AS lang,COALESCE(l.owner,'') AS owner FROM jobs j JOIN events e ON j.name='notification:' || e.id LEFT JOIN links l ON l.id=e.link_id WHERE (j.state IN ('QUEUED','RETRY') OR (j.state='RUNNING' AND j.updated<?)) AND j.next_attempt<=? ORDER BY j.updated LIMIT 5", [time() - 600, time()])->fetchAll();
     foreach ($rows as $row) {
         job($row["name"], function () use ($row) {
+            if ($row["owner"] !== "" && !notifyWanted($row["event"], $row["owner"])) {
+                sql("DELETE FROM settings WHERE key=?", ["who:" . substr($row["name"], strlen("notification:"))]);
+                return ["status" => 202, "skipped" => true];
+            }
             $path = $row["event"] === "deposit_complete" && $row["link"] ? recoveryPath($row["link"]) : null;
             $key = "who:" . substr($row["name"], strlen("notification:"));
             $who = (string) sql("SELECT value FROM settings WHERE key=?", [$key])->fetchColumn();
@@ -1226,10 +1244,10 @@ function linkDigestFor(string $owner): ?array
     }
     $lang = normLang((string) sql("SELECT lang FROM links WHERE owner=? ORDER BY created DESC LIMIT 1", [$owner])->fetchColumn());
     $T = [
-        "fr" => ["Vos liens encore ouverts (%d)", "Liens encore ouverts", "Vous avez %d lien(s) encore actif(s). Supprimez ceux dont vous n’avez plus besoin.", ["secret" => "Envoi", "deposit" => "Dépôt"], "expire le", "ouvertures", "… et %d autre(s)", "Gérer mes liens", "Ce message ne contient ni fichier, ni lien d’accès."],
-        "en" => ["Your open links (%d)", "Open links", "You have %d link(s) still active. Delete the ones you no longer need.", ["secret" => "Send", "deposit" => "Deposit"], "expires", "openings", "… and %d more", "Manage my links", "This message contains no files or access links."],
-        "es" => ["Sus enlaces abiertos (%d)", "Enlaces abiertos", "Tiene %d enlace(s) aún activo(s). Elimine los que ya no necesite.", ["secret" => "Envío", "deposit" => "Depósito"], "caduca el", "aperturas", "… y %d más", "Gestionar mis enlaces", "Este mensaje no contiene archivos ni enlaces de acceso."],
-        "sk" => ["Vaše otvorené odkazy (%d)", "Otvorené odkazy", "Máte %d stále aktívnych odkazov. Zmažte tie, ktoré už nepotrebujete.", ["secret" => "Odoslanie", "deposit" => "Odovzdanie"], "vyprší", "otvorení", "… a ďalších %d", "Spravovať moje odkazy", "Táto správa neobsahuje súbory ani prístupové odkazy."],
+        "fr" => ["Vos liens encore ouverts (%d)", "Liens encore ouverts", "Vous avez %d lien(s) encore actif(s). Supprimez ceux dont vous n’avez plus besoin.", ["secret" => "Envoi", "deposit" => "Dépôt"], "expire le", "ouvertures", "… et %d autre(s)", "Gérer mes liens", "Ce message ne contient ni fichier, ni lien d’accès.", "Gérer mes notifications"],
+        "en" => ["Your open links (%d)", "Open links", "You have %d link(s) still active. Delete the ones you no longer need.", ["secret" => "Send", "deposit" => "Deposit"], "expires", "openings", "… and %d more", "Manage my links", "This message contains no files or access links.", "Manage my notifications"],
+        "es" => ["Sus enlaces abiertos (%d)", "Enlaces abiertos", "Tiene %d enlace(s) aún activo(s). Elimine los que ya no necesite.", ["secret" => "Envío", "deposit" => "Depósito"], "caduca el", "aperturas", "… y %d más", "Gestionar mis enlaces", "Este mensaje no contiene archivos ni enlaces de acceso.", "Gestionar mis notificaciones"],
+        "sk" => ["Vaše otvorené odkazy (%d)", "Otvorené odkazy", "Máte %d stále aktívnych odkazov. Zmažte tie, ktoré už nepotrebujete.", ["secret" => "Odoslanie", "deposit" => "Odovzdanie"], "vyprší", "otvorení", "… a ďalších %d", "Spravovať moje odkazy", "Táto správa neobsahuje súbory ani prístupové odkazy.", "Spravovať moje oznámenia"],
     ][$lang];
     $lines = [sprintf($T[2], $total)];
     foreach ($rows as $r) {
@@ -1242,7 +1260,7 @@ function linkDigestFor(string $owner): ?array
     return [
         "email" => $email,
         "subject" => "[" . settings()["mailFromName"] . "] " . sprintf($T[0], $total),
-        "html" => mailLayout($T[1], $lines, [[$T[7], "/oauth2/start?rd=" . rawurlencode("/app"), true]], $T[8], $lang),
+        "html" => mailLayout($T[1], $lines, [[$T[7], "/oauth2/start?rd=" . rawurlencode("/app"), true], [$T[9], "/oauth2/start?rd=" . rawurlencode("/app?prefs=1"), false]], $T[8], $lang),
     ];
 }
 // Mondays from 08:00 (and until Tuesday, to survive a short outage): one mail per user with open links.
@@ -1254,6 +1272,9 @@ function sendLinkDigests(\DateTimeImmutable $now): void
     }
     $week = $monday->format("Y-m-d");
     foreach (sql("SELECT DISTINCT owner FROM links WHERE status='ACTIVE' AND expires>? ORDER BY owner LIMIT 200", [time()])->fetchAll(\PDO::FETCH_COLUMN) as $owner) {
+        if (!profilePrefs($owner)["digest"]) {
+            continue;
+        }
         $name = "digest:" . $week . ":" . substr(hash("sha256", $owner), 0, 16);
         if (sql("SELECT 1 FROM jobs WHERE name=? AND state='DONE'", [$name])->fetchColumn()) {
             continue;
@@ -1282,6 +1303,177 @@ function securityWatch(): array
         }
     }
     return $found;
+}
+// ---- SIEM export: audit events (no file names, no link keys) pushed as a JSON webhook or RFC 5424 syslog.
+function siemHostAllowed(string $host): bool
+{
+    $ips = filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) ? [$host] : (gethostbynamel($host) ?: []);
+    if (!$ips) {
+        return false;
+    }
+    foreach ($ips as $ip) {
+        $n = ip2long($ip);
+        if ($n === false) {
+            return false;
+        }
+        foreach ([["127.0.0.0", 8], ["0.0.0.0", 8], ["169.254.0.0", 16]] as [$net, $bits]) {
+            $mask = -1 << (32 - $bits);
+            if (($n & $mask) === (ip2long($net) & $mask)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+function siemEndpoint(string $mode, string $target): array
+{
+    if ($mode === "webhook") {
+        $u = parse_url($target);
+        return [(string) ($u["host"] ?? ""), (int) ($u["port"] ?? 443)];
+    }
+    preg_match('/^([A-Za-z0-9.-]{1,253}):([0-9]{1,5})$/D', $target, $m);
+    return [$m[1] ?? "", (int) ($m[2] ?? 0)];
+}
+function siemValidate(string $mode, string $target): void
+{
+    if ($mode === "off") {
+        return;
+    }
+    if ($mode === "webhook") {
+        $u = parse_url($target);
+        check(
+            is_array($u) &&
+                ($u["scheme"] ?? "") === "https" &&
+                !isset($u["user"]) &&
+                !isset($u["pass"]) &&
+                !isset($u["fragment"]),
+        );
+    } else {
+        check(preg_match('/^[A-Za-z0-9.-]{1,253}:[0-9]{1,5}$/D', $target) === 1);
+    }
+    [$host, $port] = siemEndpoint($mode, $target);
+    check($host !== "" && $port >= 1 && $port <= 65535 && siemHostAllowed($host));
+}
+function siemEvents(array $rows): array
+{
+    return array_map(
+        fn($r) => [
+            "id" => $r["id"],
+            "time" => gmdate("Y-m-d\TH:i:s\Z", (int) $r["at"]),
+            "event" => $r["event"],
+            "link" => $r["link_id"],
+            "user" => $r["email"],
+            "kind" => $r["kind"],
+            "bytes" => (int) $r["bytes"],
+            "chain" => $r["chain"],
+        ],
+        $rows,
+    );
+}
+function siemWebhookRequest(array $events, string $app, string $secret): array
+{
+    $body = json_encode(
+        ["source" => "secureshare", "app" => $app, "events" => $events],
+        JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE,
+    );
+    $headers = ["Content-Type: application/json", "X-SecureShare-Events: " . count($events)];
+    if ($secret !== "") {
+        $headers[] = "Authorization: Bearer " . $secret;
+        $headers[] = "X-SecureShare-Signature: sha256=" . hash_hmac("sha256", $body, $secret);
+    }
+    return [$body, $headers];
+}
+function siemSyslogLines(array $events, string $host): array
+{
+    return array_map(
+        fn($e) => "<134>1 " . $e["time"] . " " . $host . " secureshare - " .
+            preg_replace('/[^A-Za-z0-9_.-]/', "_", substr((string) $e["event"], 0, 32)) . " - " .
+            json_encode($e, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+        $events,
+    );
+}
+function siemDeliver(array $rows, array $s): void
+{
+    $events = siemEvents($rows);
+    $mode = (string) $s["siemMode"];
+    [$host, $port] = siemEndpoint($mode, (string) $s["siemTarget"]);
+    check($host !== "" && siemHostAllowed($host), 502, "siem_failed");
+    if ($mode === "webhook") {
+        $secret = $s["siemSecret"] !== "" ? (string) openBox((string) $s["siemSecret"]) : "";
+        [$body, $headers] = siemWebhookRequest($events, (string) $s["appName"], $secret);
+        $r = http((string) $s["siemTarget"], $body, $headers);
+        check($r["status"] >= 200 && $r["status"] < 300, 502, "siem_failed");
+        return;
+    }
+    $name = preg_replace('/[^A-Za-z0-9.-]/', "", (string) gethostname()) ?: "-";
+    $udp = $mode === "syslog-udp";
+    $sock = @stream_socket_client(($udp ? "udp" : "tcp") . "://" . $host . ":" . $port, $errno, $errstr, 5);
+    check($sock !== false, 502, "siem_failed");
+    stream_set_timeout($sock, 5);
+    try {
+        foreach (siemSyslogLines($events, $name) as $line) {
+            $data = $udp ? $line : $line . "\n";
+            for ($sent = 0; $sent < strlen($data); ) {
+                $n = @fwrite($sock, substr($data, $sent));
+                check($n !== false && $n > 0, 502, "siem_failed");
+                $sent += $n;
+            }
+        }
+    } finally {
+        fclose($sock);
+    }
+}
+function siemFlush(bool $wait = false): array
+{
+    $s = settings(true);
+    if ($s["siemMode"] === "off") {
+        return ["sent" => 0];
+    }
+    $state = json_decode((string) sql("SELECT value FROM settings WHERE key='siem:state'")->fetchColumn(), true) ?: [];
+    if (!$wait && ($state["next"] ?? 0) > time()) {
+        return ["sent" => 0, "waiting" => true];
+    }
+    $lock = fopen(root() . "/siem.lock", "c");
+    if (!$lock || !flock($lock, $wait ? LOCK_EX : LOCK_EX | LOCK_NB)) {
+        return ["sent" => 0, "busy" => true];
+    }
+    try {
+        $cursor = (int) sql("SELECT value FROM settings WHERE key='siem:cursor'")->fetchColumn();
+        $sent = 0;
+        for ($i = 0; $i < 5; $i++) {
+            $rows = sql(
+                "SELECT rowid AS rid,id,at,event,link_id,email,kind,bytes,chain FROM events WHERE rowid>? ORDER BY rowid LIMIT 200",
+                [$cursor],
+            )->fetchAll();
+            if (!$rows) {
+                break;
+            }
+            siemDeliver($rows, $s);
+            $cursor = (int) end($rows)["rid"];
+            sql(
+                "INSERT INTO settings(key,value,updated) VALUES('siem:cursor',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated=excluded.updated",
+                [(string) $cursor, time()],
+            );
+            $sent += count($rows);
+        }
+        sql("DELETE FROM settings WHERE key='siem:state'");
+        return ["sent" => $sent];
+    } catch (\Throwable $e) {
+        // Retry once a minute; alert tech support after ten minutes without a successful delivery.
+        $since = (int) ($state["since"] ?? time());
+        sql(
+            "INSERT INTO settings(key,value,updated) VALUES('siem:state',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated=excluded.updated",
+            [json_encode(["since" => $since, "next" => time() + 60]), time()],
+        );
+        if (time() - $since >= 600) {
+            $min = intdiv(time() - $since, 60);
+            opsAlert("siem", "Export SIEM en échec · SIEM export failing", "Aucun envoi réussi depuis " . $min . " min · No successful delivery for " . $min . " min");
+        }
+        throw $e instanceof ApiError ? $e : new ApiError(502, "siem_failed");
+    } finally {
+        flock($lock, LOCK_UN);
+        fclose($lock);
+    }
 }
 function tick(): void
 {
@@ -1327,6 +1519,11 @@ function tick(): void
         });
         job("security:" . intdiv(time(), 600), fn() => securityWatch());
         job("mailwatch:" . intdiv(time(), 600), fn() => mailWatch());
+        try {
+            siemFlush();
+        } catch (\Throwable) {
+            error_log(json_encode(["job" => "siem", "code" => "siem_failed"]));
+        }
         sendLinkDigests($now);
         warnExpiring();
         sendEventNotifications();

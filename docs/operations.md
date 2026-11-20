@@ -62,6 +62,16 @@ sudo COMPOSE="docker compose" ./scripts/rotate-key.sh     # add -f overrides to 
 
 The script keeps the previous key as `secrets/app_key.old-<date>`; verify the service (health, a login, the audit chain button in the console) and then `shred -u` that file. A failed run leaves the original key in place and restarts the stack.
 
+## SIEM export
+
+**Administration › Configuration › SIEM export** forwards the audit events (event name, time, owner e-mail, link id, kind, size, chain hash; never file names or link keys) to a security information system about every 30 seconds. Choose an HTTPS webhook (JSON batch, optional `Authorization: Bearer` token and `X-SecureShare-Signature: sha256=<HMAC of the body>`) or RFC 5424 syslog over UDP or TCP. The secret is stored encrypted and is never shown again. Turning the export on starts from the current moment; history is not replayed. **Send a test event** delivers the pending events and reports failure. After ten minutes without a successful delivery, tech support is alerted by e-mail. Syslog is unencrypted: use it only on a trusted network. The webhook certificate must be trusted by the container (public CA).
+
+## Recipients, signature, preferences and adoption
+
+**Administration › Configuration › Messages and recipients** can restrict the domains that invitation e-mails go to (an allow list or a deny list; a domain also covers its subdomains) and adds an optional signature to invitation e-mails. The restriction applies to e-mails sent from SecureShare; mail written in Outlook is not filtered by the server. The **Overview** shows adoption over 30 days: active senders, links created, share opened by the recipient and the median time to the first opening.
+
+Each user has **Preferences** in the account menu: e-mail when a link is opened, the weekly summary (also reachable from a button in that e-mail), an alert when a used link is opened again (off by default; recorded once a day per link as *reuse attempt*), and the default validity and number of openings. Expiry warnings and locked-link alerts are always sent. A sender can give a link a private name and let the recipient reply: a one-use deposit link is then added inside the encrypted message.
+
 ## Time zone and sender name
 
 Set `APP_TIMEZONE` (for example `Europe/Paris`) for report periods and e-mail dates, and `MAIL_FROM_NAME` for the default sender display name (the console setting overrides it).

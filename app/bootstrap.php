@@ -3,6 +3,7 @@ declare(strict_types=1);
 namespace SecureShare;
 use PDO;
 const LANGS = ["fr", "en", "es", "sk"];
+const TTLS = [300, 3600, 86400, 259200, 604800, 1209600, 2592000];
 function normLang(mixed $l): string
 {
     return in_array($l, LANGS, true) ? $l : "fr";
@@ -173,6 +174,16 @@ function db(): PDO
         $db->exec("CREATE TABLE IF NOT EXISTS templates(id TEXT PRIMARY KEY,owner TEXT NOT NULL,name TEXT NOT NULL,title TEXT NOT NULL DEFAULT '',instructions TEXT NOT NULL DEFAULT '',updated INTEGER NOT NULL,UNIQUE(owner,name))");
         $db->exec("PRAGMA user_version=10");
     }
+    if ((int) $db->query("PRAGMA user_version")->fetchColumn() === 10) {
+        $has = false;
+        foreach ($db->query("PRAGMA table_info(links)") as $col) {
+            $has = $has || $col["name"] === "label";
+        }
+        if (!$has) {
+            $db->exec("ALTER TABLE links ADD COLUMN label TEXT NOT NULL DEFAULT ''");
+        }
+        $db->exec("PRAGMA user_version=11");
+    }
     if ((int) $db->query("PRAGMA user_version")->fetchColumn() < 4) {
         $db->exec(
             "CREATE INDEX IF NOT EXISTS events_link ON events(link_id,at);" .
@@ -250,7 +261,7 @@ function event(string $name, ?array $link = null, int $bytes = 0): void
         }
     };
     db()->inTransaction() ? $insert() : tx($insert);
-    if (in_array($name, ["deposit_complete", "retrieval_client_ack", "expiry_warning", "link_locked"], true)
+    if (in_array($name, ["deposit_complete", "retrieval_client_ack", "expiry_warning", "link_locked", "reuse_attempt"], true)
         && ($name !== "retrieval_client_ack" || ($link["kind"] ?? "") === "secret")
         && filter_var($link["email"] ?? "", FILTER_VALIDATE_EMAIL)) {
         sql("INSERT INTO jobs(name,state,updated) VALUES(?,'QUEUED',?)", ["notification:" . $eventId, time()]);
@@ -275,6 +286,12 @@ function settingDefaults(): array
         "accent" => "#0475bb",
         "mailFromName" => env("MAIL_FROM_NAME", "SecureShare"),
         "logo" => "",
+        "siemMode" => "off",
+        "siemTarget" => "",
+        "siemSecret" => "",
+        "mailDomainMode" => "off",
+        "mailDomains" => "",
+        "mailSignature" => "",
     ];
 }
 function settingBounds(): array

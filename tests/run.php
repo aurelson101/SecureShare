@@ -668,6 +668,138 @@ test("admin settings are validated, applied to limits and branding", function ()
     eq(SecureShare\branding()["logo"], "");
     eq(SecureShare\config()["maxFileBytes"], 100 * 1048576);
 });
+test("the owner can revoke the personal link of one mailbox without touching the others", function () use ($a, $b) {
+    [$t, $l] = newLink(["limit" => 1]);
+    ready($l);
+    $base = rtrim(getenv("PUBLIC_URL") ?: "", "/");
+    SecureShare\sendLinkMail($a, ["url" => $base . "/s/" . $t . "#k=zz", "to" => ["a@example.test", "b@example.test"], "lang" => "en"]);
+    $urls = [];
+    foreach (sql("SELECT key,value FROM settings WHERE key LIKE 'outbox:%'")->fetchAll() as $row) {
+        $p = json_decode((string) SecureShare\openBox($row["value"]), true);
+        if (($p["link"] ?? "") === $l["id"] && preg_match('~/s/([A-Za-z0-9_-]{43})#k=zz~', $p["html"], $m)) {
+            $urls[$p["to"][0]] = $m[1];
+        }
+    }
+    eq(array_column(SecureShare\linkRecipients($l["id"], $a), "state", "email"), ["a@example.test" => "waiting", "b@example.test" => "waiting"]);
+    rejects(fn() => SecureShare\linkRecipients($l["id"], $b), 404);
+    rejects(fn() => SecureShare\revokeRecipient($l["id"], $b, ["email" => "a@example.test"]), 404);
+    rejects(fn() => SecureShare\revokeRecipient($l["id"], $a, ["email" => "nobody@example.test"]), 404);
+    SecureShare\revokeRecipient($l["id"], $a, ["email" => "A@Example.test"]);
+    eq(array_column(SecureShare\linkRecipients($l["id"], $a), "state", "email"), ["a@example.test" => "revoked", "b@example.test" => "waiting"]);
+    rejects(fn() => link($urls["a@example.test"], false, true), 410);
+    authorize(link($urls["b@example.test"], false, true), []);
+    eq((int) sql("SELECT COUNT(*) FROM events WHERE event='recipient_revoked' AND link_id=? AND recipient='a@example.test'", [$l["id"]])->fetchColumn(), 1);
+    rejects(fn() => SecureShare\revokeRecipient($l["id"], $a, ["email" => "b@example.test"]), 404);
+    sql("DELETE FROM settings WHERE key LIKE 'outbox:%' OR key LIKE 'remind:%'");
+});
+test("links carry a private label that is validated and dropped with the link", function () use ($a) {
+    [$t, $l] = newLink(["limit" => 1, "label" => "Contrat Dupont"]);
+    eq(sql("SELECT label FROM links WHERE id=?", [$l["id"]])->fetchColumn(), "Contrat Dupont");
+    rejects(fn() => newLink(["label" => str_repeat("x", 61)]), 400);
+    rejects(fn() => newLink(["label" => "<b>x</b>"]), 400);
+    eq(array_key_exists("label", SecureShare\adminLinks(1, "", "")["items"][0] ?? []), false);
+    SecureShare\revoke($l["id"], $a);
+    SecureShare\cleanup();
+    eq(in_array(sql("SELECT label FROM links WHERE id=?", [$l["id"]])->fetchColumn(), ["", false], true), true);
+});
+test("administrators can limit the domains that invitations go to and add a signature", function () use ($a) {
+    [$t, $l] = newLink(["limit" => 1]);
+    ready($l);
+    $url = rtrim(getenv("PUBLIC_URL") ?: "", "/") . "/s/" . $t . "#k=zz";
+    $send = fn(string $to) => SecureShare\sendLinkMail($a, ["url" => $url, "to" => [$to], "lang" => "en"]);
+    SecureShare\adminSettingsPut($a, ["mailDomainMode" => "allow", "mailDomains" => "Example.test, partner.example.org"]);
+    eq(SecureShare\settings(true)["mailDomains"], "example.test\npartner.example.org");
+    eq($send("x@example.test"), 1);
+    eq($send("y@sub.example.test"), 1);
+    rejects(fn() => $send("z@other.test"), 403);
+    rejects(fn() => $send("z@notexample.test"), 403);
+    SecureShare\adminSettingsPut($a, ["mailDomainMode" => "deny", "mailDomains" => "example.test"]);
+    rejects(fn() => $send("x@example.test"), 403);
+    eq($send("z@other.test"), 1);
+    rejects(fn() => SecureShare\adminSettingsPut($a, ["mailDomainMode" => "allow", "mailDomains" => ""]), 400);
+    rejects(fn() => SecureShare\adminSettingsPut($a, ["mailDomains" => "not a domain!"]), 400);
+    rejects(fn() => SecureShare\adminSettingsPut($a, ["mailDomainMode" => "bogus"]), 400);
+    SecureShare\adminSettingsPut($a, ["mailDomainMode" => "off", "mailSignature" => "Équipe IT\nExample Corp"]);
+    rejects(fn() => SecureShare\adminSettingsPut($a, ["mailSignature" => "<b>x</b>"]), 400);
+    [$subject, $html] = SecureShare\linkInvitationMail(sql("SELECT * FROM links WHERE id=?", [$l["id"]])->fetch(), "alice@example.test", "", "en", "/s/x");
+    eq(str_contains($html, "Équipe IT") && str_contains($html, "Example Corp"), true);
+    SecureShare\adminSettingsPut($a, ["mailDomainMode" => "off", "mailDomains" => "", "mailSignature" => ""]);
+    sql("DELETE FROM settings WHERE key LIKE 'outbox:%' OR key LIKE 'remind:%'");
+});
+test("per-user preferences: defaults, validation, notification filter and weekly digest opt-out", function () use ($a) {
+    $lang = SecureShare\profilePrefs("alice")["lang"];
+    $p = SecureShare\profilePrefs("alice");
+    eq([$p["notifyOpened"], $p["digest"], $p["notifyReuse"], $p["expiry"], $p["uses"]], [true, true, false, null, null]);
+    SecureShare\profilePut($a, ["notifyOpened" => false, "expiry" => 604800, "uses" => 3]);
+    $p = SecureShare\profilePrefs("alice");
+    eq([$p["notifyOpened"], $p["expiry"], $p["uses"], $p["lang"]], [false, 604800, 3, $lang]);
+    rejects(fn() => SecureShare\profilePut($a, ["expiry" => 123]), 400);
+    rejects(fn() => SecureShare\profilePut($a, ["uses" => 0]), 400);
+    rejects(fn() => SecureShare\profilePut($a, ["digest" => "no"]), 400);
+    rejects(fn() => SecureShare\profilePut($a, []), 400);
+    eq([SecureShare\notifyWanted("retrieval_client_ack", "alice"), SecureShare\notifyWanted("expiry_warning", "alice"), SecureShare\notifyWanted("reuse_attempt", "alice")], [false, true, false]);
+    SecureShare\profilePut($a, ["notifyReuse" => true, "expiry" => null, "uses" => null]);
+    eq([SecureShare\notifyWanted("reuse_attempt", "alice"), SecureShare\profilePrefs("alice")["expiry"]], [true, null]);
+    // weekly digest: nothing is queued for a user who opted out
+    [$t, $l] = newLink(["limit" => 2]);
+    ready($l);
+    $name = "digest:2026-11-16:" . substr(hash("sha256", "alice"), 0, 16);
+    sql("DELETE FROM jobs WHERE name LIKE 'digest:%'");
+    SecureShare\profilePut($a, ["digest" => false]);
+    SecureShare\sendLinkDigests(new DateTimeImmutable("2026-11-16 09:00", SecureShare\appZone()));
+    eq((int) sql("SELECT COUNT(*) FROM jobs WHERE name=?", [$name])->fetchColumn(), 0);
+    SecureShare\profilePut($a, ["digest" => true, "notifyOpened" => true, "notifyReuse" => false]);
+    SecureShare\sendLinkDigests(new DateTimeImmutable("2026-11-16 09:00", SecureShare\appZone()));
+    eq((int) sql("SELECT COUNT(*) FROM jobs WHERE name=?", [$name])->fetchColumn(), 1);
+    sql("DELETE FROM jobs WHERE name LIKE 'digest:%'");
+});
+test("a used link opened again is recorded once a day and can notify its owner", function () use ($a) {
+    [$t, $l] = newLink(["limit" => 1]);
+    ready($l);
+    SecureShare\reuseAttempt(link($t, false, true));
+    eq((int) sql("SELECT COUNT(*) FROM events WHERE event='reuse_attempt' AND link_id=?", [$l["id"]])->fetchColumn(), 0);
+    authorize(link($t), []);
+    $before = (int) sql("SELECT COUNT(*) FROM jobs WHERE name LIKE 'notification:%'")->fetchColumn();
+    SecureShare\reuseAttempt(link($t, false, true));
+    SecureShare\reuseAttempt(link($t, false, true));
+    eq((int) sql("SELECT COUNT(*) FROM events WHERE event='reuse_attempt' AND link_id=?", [$l["id"]])->fetchColumn(), 1);
+    eq((int) sql("SELECT COUNT(*) FROM jobs WHERE name LIKE 'notification:%'")->fetchColumn(), $before + 1);
+    [$sn, $hn] = SecureShare\notificationMail("reuse_attempt", "fr");
+    eq(str_contains($sn, "rouvert"), true);
+});
+test("the admin overview reports adoption over the last 30 days", function () use ($a) {
+    $ad = SecureShare\adminOverview($a)["adoption"];
+    eq(array_keys($ad), ["activeUsers", "created", "openedPct", "medianHours"]);
+    eq($ad["created"] >= 1 && $ad["activeUsers"] >= 1, true);
+    eq($ad["openedPct"] >= 0 && $ad["openedPct"] <= 100, true);
+});
+test("SIEM export settings are validated, the secret is sealed and events are formatted", function () use ($a) {
+    $bad = fn(array $b) => rejects(fn() => SecureShare\adminSettingsPut($a, $b), 400);
+    $bad(["siemMode" => "bogus"]);
+    $bad(["siemMode" => "webhook", "siemTarget" => "http://192.0.2.10/hook"]);
+    $bad(["siemMode" => "webhook", "siemTarget" => "https://user:pw@192.0.2.10/hook"]);
+    $bad(["siemMode" => "webhook", "siemTarget" => "https://127.0.0.1/hook"]);
+    $bad(["siemMode" => "syslog-tcp", "siemTarget" => "192.0.2.10"]);
+    $bad(["siemMode" => "syslog-udp", "siemTarget" => "169.254.169.254:514"]);
+    $max = (int) sql("SELECT COALESCE(MAX(rowid),0) FROM events")->fetchColumn();
+    SecureShare\adminSettingsPut($a, ["siemMode" => "webhook", "siemTarget" => "https://192.0.2.10/hook", "siemSecret" => "s3cret-token"]);
+    $v = SecureShare\adminSettingsGet()["values"];
+    eq([$v["siemMode"], $v["siemTarget"], $v["siemSecret"]], ["webhook", "https://192.0.2.10/hook", true]);
+    eq(str_contains((string) sql("SELECT value FROM settings WHERE key='app'")->fetchColumn(), "s3cret-token"), false);
+    eq(SecureShare\openBox(SecureShare\settings(true)["siemSecret"]), "s3cret-token");
+    eq((int) sql("SELECT value FROM settings WHERE key='siem:cursor'")->fetchColumn() >= $max, true);
+    $ev = SecureShare\siemEvents([["id" => "e1", "at" => 0, "event" => "link_created", "link_id" => "l1", "email" => "alice@example.test", "kind" => "secret", "bytes" => 5, "chain" => "c"]]);
+    eq($ev[0]["time"], "1970-01-01T00:00:00Z");
+    [$body, $headers] = SecureShare\siemWebhookRequest($ev, "SecureShare", "k");
+    eq(in_array("X-SecureShare-Signature: sha256=" . hash_hmac("sha256", $body, "k"), $headers, true), true);
+    eq(json_decode($body, true)["events"][0]["event"], "link_created");
+    $line = SecureShare\siemSyslogLines($ev, "host1")[0];
+    eq(str_starts_with($line, "<134>1 1970-01-01T00:00:00Z host1 secureshare - link_created - {"), true);
+    eq(str_contains($line, "\n"), false);
+    SecureShare\adminSettingsPut($a, ["siemMode" => "off", "siemSecretClear" => true]);
+    eq(SecureShare\adminSettingsGet()["values"]["siemSecret"], false);
+    eq(SecureShare\siemFlush()["sent"], 0);
+});
 test("expiring unused links warn their creator once", function () {
     [$t, $l] = newLink();
     sql("UPDATE links SET status='ACTIVE',created=?,expires=? WHERE id=?", [time() - 86400, time() + 3000, $l["id"]]);
