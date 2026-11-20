@@ -1272,11 +1272,8 @@ function sendLinkDigests(\DateTimeImmutable $now): void
     }
     $week = $monday->format("Y-m-d");
     foreach (sql("SELECT DISTINCT owner FROM links WHERE status='ACTIVE' AND expires>? ORDER BY owner LIMIT 200", [time()])->fetchAll(\PDO::FETCH_COLUMN) as $owner) {
-        if (!profilePrefs($owner)["digest"]) {
-            continue;
-        }
         $name = "digest:" . $week . ":" . substr(hash("sha256", $owner), 0, 16);
-        if (sql("SELECT 1 FROM jobs WHERE name=? AND state='DONE'", [$name])->fetchColumn()) {
+        if (sql("SELECT 1 FROM jobs WHERE name=? AND state='DONE'", [$name])->fetchColumn() || !profilePrefs($owner)["digest"]) {
             continue;
         }
         job($name, function () use ($owner) {

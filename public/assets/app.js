@@ -2322,7 +2322,7 @@ function editor(deposit) {
     );
   } else form.append(field("text", text), el("p", { class: "hint" }, t("textHint")), files.node);
   form.append(
-    field("linkLabel", labelInput),
+    OUTLOOK ? "" : field("linkLabel", labelInput),
     pw.node,
     el(
       "div",
@@ -2433,7 +2433,7 @@ function editor(deposit) {
               kind: "deposit",
               lang: locale,
               expiresIn: +expires.value,
-              limit: 1,
+              limit: Math.max(1, +count.value),
               crypto: { v: 1, salt: C.b64(C.random(16)), password: false, publicKey: pair.publicKey },
               title: t("replyTitle"),
               instructions: "",

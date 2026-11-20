@@ -777,6 +777,18 @@ function rotateKey(string $old, string $new): array
             sql("UPDATE settings SET value=? WHERE key=?", [sealBox($plain, $new), $r["key"]]);
             $sealed++;
         }
+        $raw = sql("SELECT value FROM settings WHERE key='app'")->fetchColumn();
+        $app = $raw ? json_decode((string) $raw, true) : null;
+        if (is_array($app) && ($app["siemSecret"] ?? "") !== "") {
+            $plain = openBox((string) $app["siemSecret"], $old);
+            if ($plain === null) {
+                $lost++;
+            } else {
+                $app["siemSecret"] = sealBox($plain, $new);
+                sql("UPDATE settings SET value=? WHERE key='app'", [json_encode($app, JSON_THROW_ON_ERROR)]);
+                $sealed++;
+            }
+        }
         $prev = "";
         $events = 0;
         foreach (sql("SELECT id,at,event,link_id,email,kind,bytes FROM events WHERE event NOT LIKE 'nginx_%' ORDER BY rowid")->fetchAll() as $e) {
@@ -997,6 +1009,19 @@ function revokeRecipient(string $id, array $a, array $b): void
             "not_found",
         );
         event("recipient_revoked", $l + ["recipient" => $email]);
+        // The revoked opening is released; a link with nothing left to open ends instead of waiting for its expiry.
+        sql(
+            "UPDATE links SET max_uses=MAX(used+(SELECT COUNT(*) FROM link_tokens t WHERE t.link_id=links.id AND t.used=0),max_uses-1) WHERE id=?",
+            [$id],
+        );
+        if (
+            sql(
+                "UPDATE links SET status='CONSUMED' WHERE id=? AND status='ACTIVE' AND used>=max_uses AND NOT EXISTS(SELECT 1 FROM link_tokens t WHERE t.link_id=links.id AND t.used=0)",
+                [$id],
+            )->rowCount() === 1
+        ) {
+            event("consumed", $l);
+        }
     });
 }
 function adminRevoke(string $id, array $a): void
@@ -1245,8 +1270,9 @@ function profilePut(array $a, array $b): void
 // A used link opened again (forwarded link?): recorded at most once a day per link, the owner may be told.
 function reuseAttempt(array $l): void
 {
-    // A fully used link (even once its payload is purged) or a personal link already opened.
-    if ($l["kind"] !== "secret" || !((int) $l["used"] >= (int) $l["max_uses"] || (int) ($l["tok_used"] ?? 0) === 1)) {
+    // A personal link already opened, or a shared link that is fully used (even once its payload is purged).
+    $spent = isset($l["tok_hash"]) ? (int) $l["tok_used"] === 1 : (int) $l["used"] >= (int) $l["max_uses"];
+    if ($l["kind"] !== "secret" || !$spent) {
         return;
     }
     if (sql("SELECT 1 FROM events WHERE event='reuse_attempt' AND link_id=? AND at>?", [$l["id"], time() - 86400])->fetchColumn()) {

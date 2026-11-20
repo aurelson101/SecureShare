@@ -689,7 +689,9 @@ test("the owner can revoke the personal link of one mailbox without touching the
     rejects(fn() => link($urls["a@example.test"], false, true), 410);
     authorize(link($urls["b@example.test"], false, true), []);
     eq((int) sql("SELECT COUNT(*) FROM events WHERE event='recipient_revoked' AND link_id=? AND recipient='a@example.test'", [$l["id"]])->fetchColumn(), 1);
-    rejects(fn() => SecureShare\revokeRecipient($l["id"], $a, ["email" => "b@example.test"]), 404);
+    // nothing is left to open (a revoked, b opened): the opening was released and the link ended
+    eq([sql("SELECT status FROM links WHERE id=?", [$l["id"]])->fetchColumn(), (int) sql("SELECT max_uses FROM links WHERE id=?", [$l["id"]])->fetchColumn()], ["CONSUMED", 1]);
+    rejects(fn() => SecureShare\revokeRecipient($l["id"], $a, ["email" => "b@example.test"]), 410);
     sql("DELETE FROM settings WHERE key LIKE 'outbox:%' OR key LIKE 'remind:%'");
 });
 test("links carry a private label that is validated and dropped with the link", function () use ($a) {
@@ -764,6 +766,15 @@ test("a used link opened again is recorded once a day and can notify its owner",
     SecureShare\reuseAttempt(link($t, false, true));
     eq((int) sql("SELECT COUNT(*) FROM events WHERE event='reuse_attempt' AND link_id=?", [$l["id"]])->fetchColumn(), 1);
     eq((int) sql("SELECT COUNT(*) FROM jobs WHERE name LIKE 'notification:%'")->fetchColumn(), $before + 1);
+    // an unopened personal link is not a reuse, even if the shared pool is spent; an opened one is
+    [$t2, $l2] = newLink(["limit" => 1]);
+    ready($l2);
+    $row = sql("SELECT * FROM links WHERE id=?", [$l2["id"]])->fetch();
+    $row["used"] = $row["max_uses"];
+    SecureShare\reuseAttempt($row + ["tok_hash" => "x", "tok_used" => 0]);
+    eq((int) sql("SELECT COUNT(*) FROM events WHERE event='reuse_attempt' AND link_id=?", [$l2["id"]])->fetchColumn(), 0);
+    SecureShare\reuseAttempt($row + ["tok_hash" => "x", "tok_used" => 1]);
+    eq((int) sql("SELECT COUNT(*) FROM events WHERE event='reuse_attempt' AND link_id=?", [$l2["id"]])->fetchColumn(), 1);
     [$sn, $hn] = SecureShare\notificationMail("reuse_attempt", "fr");
     eq(str_contains($sn, "Tentative d’ouverture"), true);
 });
@@ -1115,7 +1126,11 @@ test("long expiries, copy/reminder queueing, per-user quota and APP_KEY rotation
     $new = bin2hex(random_bytes(32));
     $box = SecureShare\sealBox("payload-xyz");
     sql("INSERT INTO settings(key,value,updated) VALUES('outbox:rot',?,?)", [$box, time()]);
+    $app = json_decode((string) sql("SELECT value FROM settings WHERE key='app'")->fetchColumn(), true) ?: [];
+    $app["siemSecret"] = SecureShare\sealBox("tok-rot");
+    sql("INSERT INTO settings(key,value,updated) VALUES('app',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [json_encode($app), time()]);
     $res = SecureShare\rotateKey($old, $new);
+    eq(SecureShare\openBox(json_decode((string) sql("SELECT value FROM settings WHERE key='app'")->fetchColumn(), true)["siemSecret"], $new), "tok-rot");
     eq($res["resealed"] >= 1, true);
     eq($res["unreadable"], 0);
     $moved = sql("SELECT value FROM settings WHERE key='outbox:rot'")->fetchColumn();
@@ -1126,6 +1141,10 @@ test("long expiries, copy/reminder queueing, per-user quota and APP_KEY rotation
     rejects(fn() => SecureShare\rotateKey($old, $new), 409);
     SecureShare\rotateKey($new, $old);
     eq(SecureShare\auditVerify()["ok"], true);
+    eq(SecureShare\openBox(json_decode((string) sql("SELECT value FROM settings WHERE key='app'")->fetchColumn(), true)["siemSecret"], $old), "tok-rot");
+    unset($app["siemSecret"]);
+    sql("UPDATE settings SET value=? WHERE key='app'", [json_encode($app)]);
+    SecureShare\settings(true);
     sql("DELETE FROM settings WHERE key='outbox:rot'");
 });
 
