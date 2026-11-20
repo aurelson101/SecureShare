@@ -304,7 +304,7 @@ function eventLabel(string $event): string
         "admin_user_deleted" => "User data deleted by admin",
         "admin_siem_test" => "SIEM test sent",
         "recipient_revoked" => "Recipient link revoked",
-        "reuse_attempt" => "A used link was opened again",
+        "reuse_attempt" => "Attempt to open a used link",
     ][$event] ?? $event;
 }
 function report(\DateTimeImmutable $start, \DateTimeImmutable $end): array
@@ -1077,10 +1077,10 @@ function notificationMail(string $event, string $lang, ?string $deepPath = null,
             "sk" => ["Dostali ste súbory", "Súbory prijaté", "Niekto vám poslal súbory alebo správu. Kliknutím na tlačidlo ich získate.", "Získať moje súbory"],
         ],
         "reuse_attempt" => [
-            "fr" => ["Un lien déjà utilisé a été rouvert", "Lien déjà utilisé rouvert", "Quelqu’un a ouvert un de vos liens qui avait déjà été utilisé. Si ce n’est pas le destinataire, le lien a peut-être été transmis : vous pouvez le supprimer.", "Voir mes liens"],
-            "en" => ["A used link was opened again", "Used link opened again", "Someone opened one of your links that had already been used. If it was not the recipient, the link may have been forwarded: you can delete it.", "See my links"],
-            "es" => ["Se ha vuelto a abrir un enlace ya usado", "Enlace usado abierto de nuevo", "Alguien abrió uno de sus enlaces que ya se había usado. Si no era el destinatario, es posible que el enlace se haya reenviado: puede eliminarlo.", "Ver mis enlaces"],
-            "sk" => ["Už použitý odkaz bol znova otvorený", "Použitý odkaz znova otvorený", "Niekto otvoril jeden z vašich odkazov, ktorý už bol použitý. Ak to nebol príjemca, odkaz mohol byť preposlaný: môžete ho zmazať.", "Zobraziť moje odkazy"],
+            "fr" => ["Tentative d’ouverture d’un lien déjà utilisé", "Lien déjà utilisé : tentative d’ouverture", "Quelqu’un a tenté d’ouvrir un de vos liens qui avait déjà été utilisé. Son contenu n’est plus disponible. Si ce n’est pas le destinataire, le lien a peut-être été transmis.", "Voir mes liens"],
+            "en" => ["Attempt to open a used link", "Used link: opening attempt", "Someone tried to open one of your links that had already been used. Its content is no longer available. If it was not the recipient, the link may have been forwarded.", "See my links"],
+            "es" => ["Intento de abrir un enlace ya usado", "Enlace ya usado: intento de apertura", "Alguien intentó abrir uno de sus enlaces que ya se había usado. Su contenido ya no está disponible. Si no era el destinatario, es posible que el enlace se haya reenviado.", "Ver mis enlaces"],
+            "sk" => ["Pokus o otvorenie použitého odkazu", "Použitý odkaz: pokus o otvorenie", "Niekto sa pokúsil otvoriť jeden z vašich odkazov, ktorý už bol použitý. Jeho obsah už nie je dostupný. Ak to nebol príjemca, odkaz mohol byť preposlaný.", "Zobraziť moje odkazy"],
         ],
         "retrieval_client_ack" => [
             "fr" => ["Votre message a été ouvert", "Message ouvert", "Le destinataire vient d’ouvrir ce que vous lui avez envoyé.", "Voir mes liens"],

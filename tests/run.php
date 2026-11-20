@@ -765,7 +765,7 @@ test("a used link opened again is recorded once a day and can notify its owner",
     eq((int) sql("SELECT COUNT(*) FROM events WHERE event='reuse_attempt' AND link_id=?", [$l["id"]])->fetchColumn(), 1);
     eq((int) sql("SELECT COUNT(*) FROM jobs WHERE name LIKE 'notification:%'")->fetchColumn(), $before + 1);
     [$sn, $hn] = SecureShare\notificationMail("reuse_attempt", "fr");
-    eq(str_contains($sn, "rouvert"), true);
+    eq(str_contains($sn, "Tentative d’ouverture"), true);
 });
 test("the admin overview reports adoption over the last 30 days", function () use ($a) {
     $ad = SecureShare\adminOverview($a)["adoption"];
@@ -1183,6 +1183,8 @@ test("the mailbox that opened a link shows in the owner's timeline only, and is 
     eq(in_array("bob@example.test", array_column($own, "recipient"), true), true);
     eq(array_unique(array_column(SecureShare\linkTimeline($l["id"], null), "recipient")), [""]);
     SecureShare\revoke($l["id"], $a);
+    // Newest link of the owner: the archive cap (10 per user, ties broken by random ids) must not purge it here.
+    sql("UPDATE links SET created=? WHERE id=?", [time() + 3600, $l["id"]]);
     SecureShare\cleanup();
     eq(array_unique(array_column(SecureShare\linkTimeline($l["id"], $a), "recipient")), [""]);
 });

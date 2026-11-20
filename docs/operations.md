@@ -70,7 +70,7 @@ The script keeps the previous key as `secrets/app_key.old-<date>`; verify the se
 
 **Administration › Configuration › Messages and recipients** can restrict the domains that invitation e-mails go to (an allow list or a deny list; a domain also covers its subdomains) and adds an optional signature to invitation e-mails. The restriction applies to e-mails sent from SecureShare; mail written in Outlook is not filtered by the server. The **Overview** shows adoption over 30 days: active senders, links created, share opened by the recipient and the median time to the first opening.
 
-Each user has **Preferences** in the account menu: e-mail when a link is opened, the weekly summary (also reachable from a button in that e-mail), an alert when a used link is opened again (off by default; recorded once a day per link as *reuse attempt*), and the default validity and number of openings. Expiry warnings and locked-link alerts are always sent. A sender can give a link a private name and let the recipient reply: a one-use deposit link is then added inside the encrypted message.
+Each user has **Preferences** in the account menu: e-mail when a link is opened, the weekly summary (also reachable from a button in that e-mail), an alert when someone tries to open a link that was already used (off by default; its content is already gone, so this only tells the owner the link may have been passed on; recorded once a day per link), and the default validity and number of openings. Expiry warnings and locked-link alerts are always sent. A sender can give a link a private name and let the recipient reply: a one-use deposit link is then added inside the encrypted message.
 
 ## Time zone and sender name
 
