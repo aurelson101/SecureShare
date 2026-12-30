@@ -115,7 +115,7 @@ The browser end-to-end scenarios (Edge/Chromium driven over CDP) cover creation,
 
 ## Documentation
 
-[DEPLOYMENT](DEPLOYMENT.md) · [Operations](docs/operations.md) · [Identity & mail](docs/identity-and-mail.md) · [Outlook add-in](docs/outlook-addin.md) · [Security](SECURITY.md) · [User guide EN](docs/user-guide-en.md) · [Guide FR](docs/user-guide-fr.md) · [Validation](docs/validation.md)
+[Installation & deployment](DEPLOYMENT.md) · [Configuration](docs/configuration.md) · [Operations](docs/operations.md) · [Identity & mail](docs/identity-and-mail.md) · [Outlook add-in](docs/outlook-addin.md) · [Security](SECURITY.md) · [User guide EN](docs/user-guide-en.md) · [Guide FR](docs/user-guide-fr.md) · [Validation](docs/validation.md)
 
 ## Limitations
 
