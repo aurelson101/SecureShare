@@ -193,13 +193,15 @@ function restoreFresh(string $archive): array
                 "invalid_backup",
             );
         }
-        $db = new \SQLite3($stage . "/share.sqlite", SQLITE3_OPEN_READONLY);
+        $db = new \SQLite3($stage . "/share.sqlite", SQLITE3_OPEN_READWRITE);
         try {
             check(
                 $db->querySingle("PRAGMA integrity_check") === "ok",
                 400,
                 "invalid_backup",
             );
+            // Also covers archives made before backups carried the marker.
+            markRestorePending($db);
         } finally {
             $db->close();
         }

@@ -32,7 +32,33 @@ To restore, stop incoming traffic and services using the target data directory. 
 sudo docker run --rm --network none --read-only --user 10001:10001   --tmpfs /tmp:rw,noexec,nosuid,size=64m,uid=10001,gid=10001   -e DATA_DIR=/data -v /srv/restore-empty:/data   -v /srv/backup:/backup:ro --entrypoint php secureshare-app:1.0.0   scripts/console.php restore /backup/full-backup.tar --empty-directory-only
 ```
 
-The restore verifies entry names, rejects links/traversal, checks hashes and SQLite integrity. Preserve the original live data directory for rollback. After a successful restore, run cleanup with the original configuration before exposing the new directory; test representative shares. An archive is sensitive even though payloads are encrypted. Independent backup retention can outlast online expiration; document this explicitly.
+The restore verifies entry names, rejects links/traversal, checks hashes and SQLite integrity. Preserve the original live data directory for rollback. After a successful restore, run cleanup with the original configuration before exposing the new directory; create a new test share and open it. An archive is sensitive even though payloads are encrypted. Independent backup retention can outlast online expiration; document this explicitly.
+
+### Links are revoked by a restore
+
+A backup cannot know what happened after it was taken: a one-time link may have been opened, or a link revoked. A restore therefore closes **everything that was open in the backup**, and reports `"priorLinks":"revoked"`:
+
+- active and uploading links become revoked, including unused ones, personal recipient links and deposit links;
+- downloads already authorized in the backup are ended;
+- queued invitation e-mails and reminders are discarded;
+- one `restore_revoked` audit event is recorded per revoked link that had not expired, visible in the sender's history (10 latest entries) and in the link timeline, plus one global `restore_invalidated` event. A large instance produces as many events, which are also forwarded to the SIEM if export is on. They are not chained (no integrity seal) when the restore container has no `APP_KEY`.
+
+This is stored in the database, so it holds after restarts. Links created after the restore work normally.
+
+**Impact to announce before restoring:** senders must create and send new links. Files received through a deposit link and not yet downloaded can no longer be opened in the restored service, and cleanup deletes their ciphertext from the restored directory. The archive still holds it, but restoring it again revokes the links again. If those files matter and the current data is still readable, have their owners download them first.
+
+Every backup copy, including the nightly `sqlite-*.sqlite` files, carries a marker that triggers the same revocation the first time the application opens it, so copying one into place by hand is covered too.
+
+**Not covered:**
+
+- A volume or virtual machine snapshot, a copy of the live `share.sqlite`, or a `.sqlite` copy made before this protection and put back by hand. Keep traffic stopped and run, before starting the services:
+
+  ```sh
+  sudo docker compose run --rm --no-deps worker php scripts/console.php revoke-restored --confirm-revoke-all
+  ```
+
+- An application image older than this protection ignores the marker. Restore with the current image; do not open a hand-copied backup with an older one.
+- Only links are handled. User blocks, settings and the audit trail return to their state at backup time: review blocked users and settings after a restore.
 
 ## Update and rollback
 
@@ -40,7 +66,7 @@ The restore verifies entry names, rejects links/traversal, checks hashes and SQL
 2. Review image changes and update immutable digests intentionally. Build new app/Nginx images without removing the running ones. Run backend/crypto/browser tests against isolated data and test configuration.
 3. Recreate **only this Compose project**. Never run `docker compose down -v`, global image pruning, or restart another application's stack.
 4. Validate health, HTTPS, anonymous authorization, fresh login, a share/deposit and worker jobs. Check error logs without printing URLs/tokens.
-5. On failure, deploy the retained source/Compose with the recorded old image tags. Do not restore a database snapshot casually: it may resurrect old use counts. Restore into a fresh directory only when needed, with traffic stopped and explicit recovery checks.
+5. On failure, deploy the retained source/Compose with the recorded old image tags. Do not restore a database snapshot casually: it revokes every link that was open in it (see Backup and restore). Restore into a fresh directory only when needed, with traffic stopped and explicit recovery checks.
 
 The host renewal timer is for the shared-host deployment; standalone uses its Certbot renewal loop. Test challenge configuration in staging. A renewal failure is reported through the shared-host script when Graph is available, and certificate expiry is checked daily. The standalone loop logs renewal failure and retries; external monitoring must observe its logs as well as expiry.
 

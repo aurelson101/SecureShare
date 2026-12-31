@@ -20,7 +20,9 @@ if ($command === "restore") {
     if (($argv[3] ?? "") !== "--empty-directory-only") {
         throw new RuntimeException("Explicit --empty-directory-only required");
     }
-    echo json_encode(SecureShare\restoreFresh($argv[2] ?? ""));
+    $result = SecureShare\restoreFresh($argv[2] ?? "");
+    db(); // Closes every restored link now, before any service is started.
+    echo json_encode($result + ["priorLinks" => "revoked"]);
     exit();
 }
 db();
@@ -127,6 +129,15 @@ switch ($command) {
             $files[$flag] = trim((string) file_get_contents($path));
         }
         echo json_encode(SecureShare\rotateKey($files["--old-file"], $files["--new-file"])), "\n";
+        break;
+    case "revoke-restored":
+        // For data put back without a marker: volume snapshot or a copy made by an older version.
+        if (($argv[2] ?? "") !== "--confirm-revoke-all") {
+            throw new RuntimeException("Explicit --confirm-revoke-all required");
+        }
+        SecureShare\markRestorePending(new SQLite3(SecureShare\root() . "/share.sqlite"));
+        SecureShare\quarantineRestored();
+        echo json_encode(["priorLinks" => "revoked"]);
         break;
     case "backup":
         echo SecureShare\fullBackup();

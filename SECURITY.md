@@ -26,7 +26,7 @@ The server cannot antivirus-scan plaintext it never receives. Recipients must sc
 
 Opening a preview does not consume a use. Authorization reserves a use atomically; an interrupted request retains its short-lived session for retries. Ciphertexts are deleted after successful client acknowledgement, expiration or revocation, while active sessions are protected until completion/timeout. Cleanup runs every five minutes. Deletion on SSDs, snapshots and independent backups is not guaranteed physical erasure.
 
-Operational metadata is retained 90 days by default. Local backup artifacts expire after 24 hours and full backup creation keeps at most two archives. An offline backup has its own retention responsibility. Restored expired/revoked data remains subject to the restored database state; always run cleanup before allowing traffic after restore.
+Operational metadata is retained 90 days by default. Local backup artifacts expire after 24 hours and full backup creation keeps at most two archives. An offline backup has its own retention responsibility. A restored backup cannot prove which links were used or revoked afterwards, so restoring revokes every link that was open in it; volume snapshots need an explicit command. See [operations](docs/operations.md#links-are-revoked-by-a-restore). Always run cleanup before allowing traffic after restore.
 
 Logs exclude request URLs, queries, bearer tokens and payloads. Nginx access and Docker logs rotate at approximately 50 MiB per stream (10 MiB x five files); rotation is periodic and can briefly exceed that amount. Aggregate logs across all services have a larger total. Host-level forwarding/retention must be configured separately.
 

@@ -180,6 +180,13 @@ function pruneBackups(int $keep = 3): void
         unlink($old);
     }
 }
+// Written into copies only, never into the live database: see quarantineRestored().
+function markRestorePending(\SQLite3 $copy): void
+{
+    if (!$copy->exec("INSERT OR REPLACE INTO settings(key,value,updated) VALUES('" . RESTORE_MARKER . "','1'," . time() . ")")) {
+        throw new \RuntimeException("Restore marker failed");
+    }
+}
 function backupDatabase(string $path): void
 {
     $source = new \SQLite3(root() . "/share.sqlite", SQLITE3_OPEN_READONLY);
@@ -193,6 +200,7 @@ function backupDatabase(string $path): void
         if ($dest->querySingle("PRAGMA integrity_check") !== "ok") {
             throw new \RuntimeException("Backup integrity failed");
         }
+        markRestorePending($dest);
     } finally {
         $source->close();
         $dest->close();

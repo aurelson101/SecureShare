@@ -192,11 +192,41 @@ function db(): PDO
                 "PRAGMA user_version=4",
         );
     }
+    try {
+        quarantineRestored();
+    } catch (\Throwable $e) {
+        $db = null; // Never hand out a restored database that is still trusted.
+        throw $e;
+    }
     if ($new) {
         chmod(root() . "/share.sqlite", 0600);
         $db->exec("PRAGMA optimize");
     }
     return $db;
+}
+// Backup copies carry this marker. Use counts and revocations may have changed since the copy was
+// taken, so nothing that was open in it is trusted: everything is closed once, in one transaction.
+const RESTORE_MARKER = "restore:pending";
+function quarantineRestored(): void
+{
+    if (!sql("SELECT 1 FROM settings WHERE key=?", [RESTORE_MARKER])->fetchColumn()) {
+        return;
+    }
+    tx(function () {
+        if (sql("DELETE FROM settings WHERE key=?", [RESTORE_MARKER])->rowCount() !== 1) {
+            return; // Another process did it first.
+        }
+        // One event per link, so each sender sees why it stopped working. Read before the update.
+        foreach (sql("SELECT id,email,kind FROM links WHERE status IN ('ACTIVE','UPLOADING') AND expires>?", [time()])->fetchAll() as $l) {
+            event("restore_revoked", $l);
+        }
+        sql("UPDATE links SET status='REVOKED' WHERE status IN ('ACTIVE','UPLOADING')");
+        // A download already authorized does not look at the link status.
+        sql("UPDATE transfers SET state='EXPIRED' WHERE state='ACTIVE'");
+        // Queued invitations and reminders would send links that no longer open.
+        sql("DELETE FROM settings WHERE key LIKE 'outbox:%' OR key LIKE 'remind:%'");
+        event("restore_invalidated");
+    });
 }
 function sql(string $q, array $args = []): \PDOStatement
 {

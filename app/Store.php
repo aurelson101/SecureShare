@@ -504,7 +504,7 @@ function revoke(string $id, array $a): void
 function history(array $a): array
 {
     return sql(
-        "SELECT e.at,e.event,e.kind,e.bytes,substr(e.link_id,1,8) AS ref FROM events e JOIN links l ON l.id=e.link_id WHERE l.owner=? AND e.event IN ('link_created','upload_complete','deposit_complete','retrieval_authorized','retrieval_client_ack','expired','revoked','admin_revoked','consumed','extended','uses_added','link_locked','link_emailed','link_email_failed') ORDER BY e.at DESC,e.rowid DESC LIMIT 10",
+        "SELECT e.at,e.event,e.kind,e.bytes,substr(e.link_id,1,8) AS ref FROM events e JOIN links l ON l.id=e.link_id WHERE l.owner=? AND e.event IN ('link_created','upload_complete','deposit_complete','retrieval_authorized','retrieval_client_ack','expired','revoked','admin_revoked','restore_revoked','consumed','extended','uses_added','link_locked','link_emailed','link_email_failed') ORDER BY e.at DESC,e.rowid DESC LIMIT 10",
         [$a["id"]],
     )->fetchAll();
 }

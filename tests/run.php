@@ -584,6 +584,50 @@ test(
     },
 );
 
+test(
+    "a restored backup never reopens a consumed one-time link",
+    function () {
+        [$used, $usedLink] = newLink();
+        ready($usedLink);
+        [$unused, $unusedLink] = newLink();
+        ready($unusedLink);
+        $archive = SecureShare\fullBackup();
+        $plain = $GLOBALS["dir"] . "/nightly.sqlite";
+        SecureShare\backupDatabase($plain);
+        authorize(link($used), []);
+        rejects(fn() => authorize(link($used), []), 410);
+        // Every run is a new process, as after a restart. Exit 10 means refused with 410.
+        $run = function (string $dir, array $args): int {
+            $env = array_merge(getenv(), ["DATA_DIR" => $dir, "SS_TEST_DIR" => $dir]);
+            $p = proc_open([PHP_BINARY, ...$args], [1 => ["pipe", "w"], 2 => ["pipe", "w"]], $pipes, null, $env);
+            stream_get_contents($pipes[1]);
+            stream_get_contents($pipes[2]);
+            return proc_close($p);
+        };
+        $full = $GLOBALS["dir"] . "/after-restore";
+        eq($run($full, [__DIR__ . "/../scripts/console.php", "restore", $archive, "--empty-directory-only"]), 0);
+        // A database copy put back by hand, without the restore command.
+        $manual = $GLOBALS["dir"] . "/after-manual-copy";
+        mkdir($manual, 0700);
+        copy($plain, $manual . "/share.sqlite");
+        foreach ([$full, $manual] as $dir) {
+            foreach ([$used, $used, $unused] as $t) {
+                eq($run($dir, [__FILE__, "race", $t]), 10);
+            }
+        }
+        // The sender's history names every link that was open in the backup: both of them,
+        // since the consumed one was still open when the backup was taken.
+        foreach ([$full, $manual] as $dir) {
+            $db = new SQLite3($dir . "/share.sqlite", SQLITE3_OPEN_READONLY);
+            foreach ([$usedLink, $unusedLink] as $l) {
+                eq($db->querySingle("SELECT COUNT(*) FROM events WHERE event='restore_revoked' AND link_id='" . $l["id"] . "'"), 1);
+            }
+            $db->close();
+        }
+        // The live database the copies came from is not affected.
+        authorize(link($unused), []);
+    },
+);
 test("notification queue is created only for completed external actions", function () {
     $l = ["id" => id(), "email" => "owner@example.test", "kind" => "secret"];
     $before = (int) sql("SELECT COUNT(*) FROM jobs WHERE name LIKE 'notification:%'")->fetchColumn();
@@ -883,8 +927,7 @@ test("admin users, event filters, csv and link timelines", function () use ($a, 
     eq(SecureShare\csvCell("=1+1"), "\"'=1+1\"");
     eq(SecureShare\csvCell('a"b'), '"a""b"');
     $csv = SecureShare\adminEventsCsv("", "");
-    eq(str_starts_with($csv, "at,event,reference,email,kind,bytes
-"), true);
+    eq(str_starts_with($csv, "at,event,reference,email,kind,bytes\r\n"), true);
 });
 
 test("password links verify the proof, lock after 10 failures and notify", function () use ($a) {
